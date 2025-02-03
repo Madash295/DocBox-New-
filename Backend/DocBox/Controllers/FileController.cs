@@ -24,11 +24,6 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using FileSharing = DocBox.Models.FileSharing;
 using System.Collections.Concurrent;
-using Microsoft.ML.OnnxRuntime.Tensors;
-using Microsoft.ML.OnnxRuntime;
-
-using Microsoft.ML.OnnxRuntime;
-using Microsoft.ML.OnnxRuntime.Tensors;
 
 
 
