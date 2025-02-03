@@ -360,6 +360,170 @@ namespace DocBox.Controllers
             }
         }
 
+        [HttpGet("open-shared-file")]
+        public async Task<IActionResult> OpenSharedFile([FromQuery] int fileSharingId)
+        {
+            try
+            {
+                // Validate input
+                if (fileSharingId <= 0)
+                {
+                    return BadRequest("Invalid file sharing ID.");
+                }
+
+                // Get authenticated user
+                var currentUser = await GetAuthenticatedUserAsync();
+                if (currentUser == null)
+                {
+                    return Unauthorized("User not authenticated.");
+                }
+
+                // Retrieve file sharing record with related data
+                var fileAccess = await _context.FileSharings
+                    .Include(fs => fs.OwnerUser)
+                        .ThenInclude(u => u.Company)
+                    .Include(fs => fs.FileAccessControls)
+                        .ThenInclude(fac => fac.AccessType)
+                    .FirstOrDefaultAsync(fs => fs.FileSharingId == fileSharingId && fs.SharedWithUserId == currentUser.UserId);
+
+                if (fileAccess == null)
+                {
+                    return StatusCode(403, "File not shared with you or does not exist.");
+                }
+
+                // Validate access control
+                var accessControl = fileAccess.FileAccessControls.FirstOrDefault();
+                if (accessControl == null)
+                {
+                    return StatusCode(403, "No access control found.");
+                }
+
+                // Check time restrictions if applicable
+                var now = DateTime.UtcNow;
+                if (accessControl.AccessType.RequiresTimeRestriction == true)
+                {
+                    if (accessControl.StartTime > now ||
+                        (accessControl.EndTime.HasValue && accessControl.EndTime < now))
+                    {
+                        return StatusCode(403, "Access time has expired.");
+                    }
+                }
+
+                // Get owner's directory structure
+                var owner = fileAccess.OwnerUser;
+                var ownerFolderPath = Path.Combine(
+                    Directory.GetCurrentDirectory(),
+                    "wwwroot",
+                    owner.Company.CompanyName,
+                    owner.Email
+                );
+
+                // Construct full path using owner's directory
+                var fullPath = Path.Combine(ownerFolderPath, fileAccess.FilePath);
+
+                // Normalize and validate path
+                fullPath = Path.GetFullPath(fullPath);
+                if (!fullPath.StartsWith(ownerFolderPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    return BadRequest("Invalid file path configuration.");
+                }
+
+                // Verify file existence
+                if (!System.IO.File.Exists(fullPath))
+                {
+                    return NotFound("File does not exist.");
+                }
+
+                // Prepare file information
+                var fileInfo = new FileInfo(fullPath);
+                var fileType = GetFileType(fileInfo.Extension);
+                if (fileType == null)
+                {
+                    return BadRequest("Unsupported file type.");
+                }
+
+                // Generate secure access tokens
+                var hostUrl = $"{Request.Scheme}://{Request.Host}";
+                var documentKey = GenerateDocumentKey(fileAccess.FilePath);
+
+                // Store in cache with expiration
+                _memoryCache.Set(documentKey, new
+                {
+                    userId = currentUser.UserId,
+                    filePath = fileAccess.FilePath,
+                    ownerId = owner.UserId
+                }, TimeSpan.FromMinutes(15));
+
+                // Generate download token
+                var downloadToken = GenerateDownloadToken(fileAccess.FilePath, currentUser.UserId);
+
+                // Now use downloadToken safely
+               
+                var downloadUrl = $"{hostUrl}/api/File/shared-files/{fileAccess.FileSharingId}?token={downloadToken}";
+
+                // Build document configuration
+                var document = new Dictionary<string, object>
+                {
+                    ["fileType"] = fileType,
+                    ["key"] = documentKey,
+                    ["title"] = fileInfo.Name,
+                    ["url"] = downloadUrl,  
+                    ["permissions"] = GetAccessTypeDetails(accessControl.AccessType.AccessName)
+                };
+
+                // Configure editor settings
+                var editorConfig = new Dictionary<string, object>
+                {
+                    ["callbackUrl"] = $"{hostUrl}/api/File/save",
+                    ["user"] = new Dictionary<string, object>
+                    {
+                        ["id"] = currentUser.UserId.ToString(),
+                        ["name"] = currentUser.Username
+                    },
+                    ["customization"] = new Dictionary<string, object>
+                    {
+                        ["chat"] = false,
+                        ["comments"] = false,
+                        ["zoom"] = 100
+                    }
+                };
+
+                // Generate JWT token
+                var documentType = GetDocumentType(fileType);
+                var tokenPayload = new Dictionary<string, object>
+                {
+                    ["filePath"] = fileAccess.FilePath,
+                    ["userId"] = currentUser.UserId,
+                    ["ownerId"] = owner.UserId,
+                    ["documentType"] = documentType,
+                    ["document"] = document,
+                    ["editorConfig"] = editorConfig,
+                    ["exp"] = DateTimeOffset.UtcNow.AddMinutes(15).ToUnixTimeSeconds()
+                };
+
+                var token = JwtManager.Encode(tokenPayload);
+
+                // Final response
+                return Ok(new
+                {
+                    token = token,
+                    documentData = new Dictionary<string, object>
+                    {
+                        ["type"] = "desktop",
+                        ["document"] = document,
+                        ["editorConfig"] = editorConfig,
+                        ["documentType"] = documentType
+                    }
+                });
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Error opening shared file: {ex.Message}");
+                return StatusCode(500, "Internal server error while opening the shared file.");
+            }
+        }
+
+
 
         #endregion
 
@@ -789,6 +953,75 @@ namespace DocBox.Controllers
 
             var contentType = GetContentType(fullPath);
             return PhysicalFile(fullPath, contentType);
+        }
+
+
+        [HttpGet("shared-files/{fileSharingId}")]
+        [AllowAnonymous]
+        public async Task<IActionResult> GetSharedFile(int fileSharingId, [FromQuery] string token)
+        {
+            try
+            {
+                if (!JwtManager.ValidateToken(token, out var claims))
+                {
+                    return Unauthorized("Invalid or expired token.");
+                }
+
+                var userId = int.Parse(claims["userId"].ToString());
+                var currentUser = await _context.Users.FindAsync(userId);
+                if (currentUser == null) return Unauthorized("User not found.");
+
+                var fileSharing = await _context.FileSharings
+                    .Include(fs => fs.OwnerUser)
+                        .ThenInclude(u => u.Company)
+                    .Include(fs => fs.FileAccessControls)
+                        .ThenInclude(fac => fac.AccessType)
+                    .FirstOrDefaultAsync(fs => fs.FileSharingId == fileSharingId);
+
+                if (fileSharing == null || fileSharing.SharedWithUserId != userId)
+                {
+                    return StatusCode(403, "File not shared with you.");
+                }
+
+                // Validate access control
+                var accessControl = fileSharing.FileAccessControls.FirstOrDefault();
+                if (accessControl == null)
+                {
+                    return StatusCode(403, "No access control found.");
+                }
+
+                // Check time restrictions
+                var now = DateTime.UtcNow;
+                if ((accessControl.AccessType.RequiresTimeRestriction ?? false) &&
+                 (accessControl.StartTime > now ||
+                 (accessControl.EndTime.HasValue && accessControl.EndTime < now)))
+                {
+                    return StatusCode(403, "Access time has expired.");
+                }
+
+                    // Get owner's directory
+                    var ownerFolderPath = GetUserFolderPath(fileSharing.OwnerUser);
+                var fullPath = Path.Combine(ownerFolderPath, fileSharing.FilePath);
+
+                // Security check
+                fullPath = Path.GetFullPath(fullPath);
+                if (!fullPath.StartsWith(ownerFolderPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    return BadRequest("Invalid file path configuration.");
+                }
+
+                if (!System.IO.File.Exists(fullPath))
+                {
+                    return NotFound("File does not exist.");
+                }
+
+                return PhysicalFile(fullPath, GetContentType(fullPath));
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Error retrieving shared file: {ex.Message}");
+                return StatusCode(500, "Internal server error");
+            }
         }
 
 
@@ -1542,6 +1775,7 @@ namespace DocBox.Controllers
             // Validate file exists
             var userFolderPath = GetUserFolderPath(currentUser);
             var fullFilePath = Path.Combine(userFolderPath, request.FilePath);
+            var relativePath = Path.GetRelativePath(userFolderPath, fullFilePath);
 
             if (!System.IO.File.Exists(fullFilePath))
             {
@@ -1580,7 +1814,7 @@ namespace DocBox.Controllers
                 // Create file sharing record
                 var fileSharing = new FileSharing
                 {
-                    FilePath = request.FilePath,
+                    FilePath = relativePath,
                     OwnerUserId = currentUser.UserId,
                     SharedWithUserId = sharedWithUserId,
                     CreatedAt = DateTime.UtcNow,
