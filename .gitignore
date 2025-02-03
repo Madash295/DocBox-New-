@@ -1,0 +1,7 @@
+.vs/
+Backend/.vs/
+bin/
+obj/
+Debug/
+Release/
+packages/

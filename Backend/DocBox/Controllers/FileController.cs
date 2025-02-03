@@ -1,0 +1,1797 @@
+﻿using DocBox.Models;
+
+using DocBox.Models.CallbackRequest;
+using DocBox.Models.FileOperations;
+
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.StaticFiles;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Caching.Memory;
+using Newtonsoft.Json;
+using System.IO.Compression;
+using System.Security.Claims;
+using System.Text;
+
+using System.Text.RegularExpressions;
+using Tesseract;
+using DocumentFormat.OpenXml.Packaging;
+using DocumentFormat.OpenXml.Wordprocessing;
+using DocumentFormat.OpenXml.Presentation;
+using DocumentFormat.OpenXml.Spreadsheet;
+using System.Drawing;
+using System.Drawing.Imaging;
+using FileSharing = DocBox.Models.FileSharing;
+using System.Collections.Concurrent;
+using Microsoft.ML.OnnxRuntime.Tensors;
+using Microsoft.ML.OnnxRuntime;
+
+using Microsoft.ML.OnnxRuntime;
+using Microsoft.ML.OnnxRuntime.Tensors;
+
+
+
+namespace DocBox.Controllers
+{
+    [Route("api/[controller]")]
+    [ApiController]
+    [Authorize]
+    public class FileController : ControllerBase
+    {
+        private readonly DocboxContext _context;
+        private readonly string[] _allowedExtensions = new[]
+        {
+            ".docx", ".doc", ".odt", ".rtf", ".txt", ".pdf",
+            ".xlsx", ".xls", ".ods", ".csv",
+            ".pptx", ".ppt", ".odp", ".jpg", ".jpeg", ".png", ".bmp", ".gif"
+        };
+        private readonly IMemoryCache _memoryCache;
+
+        public FileController(DocboxContext context, IMemoryCache memoryCache)
+        {
+            _context = context;
+            _memoryCache = memoryCache;
+        }
+
+        #region Helper Methods
+
+        private async Task<User> GetAuthenticatedUserAsync()
+        {
+            var userIdClaim = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+
+            if (string.IsNullOrEmpty(userIdClaim))
+            {
+                return null;
+            }
+
+            if (!int.TryParse(userIdClaim, out int userId))
+            {
+                return null;
+            }
+
+            var user = await _context.Users
+                .Include(u => u.Company)
+                .FirstOrDefaultAsync(u => u.UserId == userId);
+
+            return user;
+        }
+
+        private string GetUserFolderPath(User user)
+        {
+            var userFolderPath = Path.Combine(Directory.GetCurrentDirectory(), "wwwroot", user.Company.CompanyName, user.Email);
+
+            if (!Directory.Exists(userFolderPath))
+            {
+                Directory.CreateDirectory(userFolderPath);
+            }
+
+            return userFolderPath;
+        }
+
+        private string GenerateDocumentKey(string filePath)
+        {
+            return Convert.ToBase64String(Encoding.UTF8.GetBytes(filePath));
+        }
+
+        private string? GetFileType(string extension)
+        {
+            return extension.ToLower() switch
+            {
+                ".docx" => "docx",
+                ".xlsx" => "xlsx",
+                ".pptx" => "pptx",
+                _ => null
+            };
+        }
+
+        private string GetDocumentType(string fileType)
+        {
+            return fileType switch
+            {
+                "docx" => "text",
+                "xlsx" => "cell",
+                "pptx" => "presentation",
+                _ => "text"
+            };
+        }
+
+        private bool IsValidFileName(string fileName)
+        {
+
+            return !fileName.Contains("..") && !Path.GetInvalidFileNameChars().Any(c => fileName.Contains(c));
+        }
+
+        #endregion
+
+
+
+        #region Create File Endpoint
+
+        [HttpPost("create-file")]
+        public async Task<IActionResult> CreateFile([FromBody] CreateFileRequest request)
+        {
+            if (request == null || string.IsNullOrWhiteSpace(request.FileType) || string.IsNullOrWhiteSpace(request.FileName))
+            {
+                return BadRequest("Invalid request data.");
+            }
+
+
+            var fileExtension = request.FileType.ToLower() switch
+            {
+                "document" => ".docx",
+                "excel" => ".xlsx",
+                "ppt" => ".pptx",
+                _ => null
+            };
+
+            if (fileExtension == null)
+            {
+                return BadRequest("Unsupported file type. Allowed types are: document, excel, ppt.");
+            }
+
+            // Sanitize FileName
+            var sanitizedFileName = Path.GetFileNameWithoutExtension(request.FileName);
+            if (string.IsNullOrEmpty(sanitizedFileName))
+            {
+                return BadRequest("Invalid file name.");
+            }
+
+            sanitizedFileName = sanitizedFileName + fileExtension;
+
+            if (!IsValidFileName(sanitizedFileName))
+            {
+                return BadRequest("Invalid file name.");
+            }
+
+            var user = await GetAuthenticatedUserAsync();
+            if (user == null)
+            {
+                return Unauthorized("User not found.");
+            }
+
+            var userFolderPath = GetUserFolderPath(user);
+
+
+            var targetDirectory = string.IsNullOrEmpty(request.Path)
+                ? userFolderPath
+                : Path.Combine(userFolderPath, request.Path);
+
+
+            targetDirectory = Path.GetFullPath(targetDirectory);
+            if (!targetDirectory.StartsWith(userFolderPath, StringComparison.OrdinalIgnoreCase))
+            {
+                return BadRequest("Invalid path specified.");
+            }
+
+
+            if (!Directory.Exists(targetDirectory))
+            {
+                Directory.CreateDirectory(targetDirectory);
+            }
+
+            var fullPath = Path.Combine(targetDirectory, sanitizedFileName);
+
+
+            if (System.IO.File.Exists(fullPath))
+            {
+                return BadRequest("A file with the same name already exists.");
+            }
+
+            try
+            {
+
+                using (var stream = new FileStream(fullPath, FileMode.CreateNew))
+                {
+
+                }
+
+                return Ok(new { Message = "File created successfully.", FilePath = Path.GetRelativePath(userFolderPath, fullPath) });
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Error creating file: {ex.Message}");
+                return StatusCode(500, "Internal server error during file creation.");
+            }
+        }
+
+        #endregion
+
+        #region Open File Endpoint
+
+        [HttpGet("open-file")]
+        public async Task<IActionResult> OpenFile([FromQuery] string path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return BadRequest("File path is required.");
+            }
+
+            var user = await GetAuthenticatedUserAsync();
+            if (user == null)
+            {
+                return Unauthorized("User not found.");
+            }
+
+            var userFolderPath = GetUserFolderPath(user);
+            var fullPath = Path.Combine(userFolderPath, path);
+
+            fullPath = Path.GetFullPath(fullPath);
+            if (!fullPath.StartsWith(userFolderPath, StringComparison.OrdinalIgnoreCase))
+            {
+                return BadRequest("Invalid file path.");
+            }
+
+            if (!System.IO.File.Exists(fullPath))
+            {
+                return NotFound("File does not exist.");
+            }
+
+            try
+            {
+                var fileInfo = new FileInfo(fullPath);
+                var fileType = GetFileType(fileInfo.Extension);
+
+                if (fileType == null)
+                {
+                    return BadRequest("Unsupported file type.");
+                }
+
+                var hostUrl = $"{Request.Scheme}://{Request.Host}";
+
+
+                var documentKey = GenerateDocumentKey(path);
+
+
+                var cacheEntryOptions = new MemoryCacheEntryOptions()
+                    .SetAbsoluteExpiration(TimeSpan.FromMinutes(15));
+
+                _memoryCache.Set(documentKey, new { userId = user.UserId, filePath = path }, cacheEntryOptions);
+
+
+                var downloadToken = GenerateDownloadToken(path, user.UserId);
+
+                var document = new Dictionary<string, object>
+                {
+                    ["fileType"] = fileType,
+                    ["key"] = documentKey, // Use the generated key
+                    ["title"] = fileInfo.Name,
+                    ["url"] = $"{hostUrl}/api/File/files/{Uri.EscapeDataString(path)}?token={downloadToken}",
+                    ["permissions"] = new Dictionary<string, object>
+                    {
+                        ["edit"] = true,
+
+
+                    }
+                };
+
+                var editorConfig = new Dictionary<string, object>
+                {
+                    ["callbackUrl"] = $"{hostUrl}/api/File/save",
+                    ["user"] = new Dictionary<string, object>
+                    {
+                        ["id"] = user.UserId.ToString(),
+                        ["name"] = user.Username
+                    },
+                    ["customization"] = new Dictionary<string, object>
+                    {
+                        ["chat"] = false,
+                        ["comments"] = false,
+                        ["zoom"] = 100
+                    }
+                };
+
+                var documentType = GetDocumentType(fileType);
+
+
+                var tokenPayload = new Dictionary<string, object>
+                {
+                    ["filePath"] = path,
+                    ["userId"] = user.UserId,
+                    ["documentType"] = documentType,
+                    ["document"] = document,
+                    ["editorConfig"] = editorConfig,
+                    ["exp"] = DateTimeOffset.UtcNow.AddMinutes(15).ToUnixTimeSeconds()
+                };
+
+
+                var token = JwtManager.Encode(tokenPayload);
+
+
+                document["token"] = token;
+                editorConfig["token"] = token;
+
+                var documentData = new Dictionary<string, object>
+                {
+                    ["type"] = "desktop",
+                    ["document"] = document,
+                    ["editorConfig"] = editorConfig,
+                    ["documentType"] = documentType
+                };
+
+                Console.WriteLine($"documentData: {JsonConvert.SerializeObject(documentData)}");
+
+                return Ok(new
+                {
+                    token = token,
+                    documentData = documentData
+                });
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Error opening file: {ex.Message}");
+                return StatusCode(500, "Internal server error while opening the file.");
+            }
+        }
+
+
+        #endregion
+
+        #region Edit File Endpoint
+
+        [HttpGet("Edit-file")]
+        public async Task<IActionResult> EditFile([FromQuery] string path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return BadRequest("File path is required.");
+            }
+
+            var user = await GetAuthenticatedUserAsync();
+            if (user == null)
+            {
+                return Unauthorized("User not found.");
+            }
+
+            var userFolderPath = GetUserFolderPath(user);
+            var fullPath = Path.Combine(userFolderPath, path);
+
+            fullPath = Path.GetFullPath(fullPath);
+            if (!fullPath.StartsWith(userFolderPath, StringComparison.OrdinalIgnoreCase))
+            {
+                return BadRequest("Invalid file path.");
+            }
+
+            if (!System.IO.File.Exists(fullPath))
+            {
+                return NotFound("File does not exist.");
+            }
+
+            try
+            {
+                var fileInfo = new FileInfo(fullPath);
+                var fileType = GetFileType(fileInfo.Extension);
+
+                if (fileType == null)
+                {
+                    return BadRequest("Unsupported file type.");
+                }
+
+                var hostUrl = $"{Request.Scheme}://{Request.Host}";
+
+
+                var documentKey = GenerateDocumentKey(path);
+
+
+                var cacheEntryOptions = new MemoryCacheEntryOptions()
+                    .SetAbsoluteExpiration(TimeSpan.FromMinutes(15));
+
+                _memoryCache.Set(documentKey, new { userId = user.UserId, filePath = path }, cacheEntryOptions);
+
+
+                var downloadToken = GenerateDownloadToken(path, user.UserId);
+
+                var document = new Dictionary<string, object>
+                {
+                    ["fileType"] = fileType,
+                    ["key"] = documentKey, // Use the generated key
+                    ["title"] = fileInfo.Name,
+                    ["url"] = $"{hostUrl}/api/File/files/{Uri.EscapeDataString(path)}?token={downloadToken}",
+                    ["permissions"] = new Dictionary<string, object>
+                    {
+                        ["edit"] = true,
+                        ["copy"] = true,
+                        ["download"] = true,
+                        ["print"] = true,
+                        ["review"] = true
+                    }
+                };
+
+                var editorConfig = new Dictionary<string, object>
+                {
+                    ["callbackUrl"] = $"{hostUrl}/api/File/save",
+                    ["user"] = new Dictionary<string, object>
+                    {
+                        ["id"] = user.UserId.ToString(),
+                        ["name"] = user.Username
+                    },
+                    ["customization"] = new Dictionary<string, object>
+                    {
+                        ["chat"] = false,
+                        ["comments"] = false,
+
+                        ["zoom"] = 100
+                    }
+                };
+
+                var documentType = GetDocumentType(fileType);
+
+
+                var tokenPayload = new Dictionary<string, object>
+                {
+                    ["filePath"] = path,
+                    ["userId"] = user.UserId,
+                    ["documentType"] = documentType,
+                    ["document"] = document,
+                    ["editorConfig"] = editorConfig,
+                    ["exp"] = DateTimeOffset.UtcNow.AddMinutes(15).ToUnixTimeSeconds()
+                };
+
+
+                var token = JwtManager.Encode(tokenPayload);
+
+
+                document["token"] = token;
+                editorConfig["token"] = token;
+
+                var documentData = new Dictionary<string, object>
+                {
+                    ["type"] = "desktop",
+                    ["document"] = document,
+                    ["editorConfig"] = editorConfig,
+                    ["documentType"] = documentType
+                };
+
+                Console.WriteLine($"documentData: {JsonConvert.SerializeObject(documentData)}");
+
+                return Ok(new
+                {
+                    token = token,
+                    documentData = documentData
+                });
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Error opening file: {ex.Message}");
+                return StatusCode(500, "Internal server error while opening the file.");
+            }
+        }
+
+
+
+        private string GenerateDownloadToken(string filePath, int userId)
+        {
+            var payload = new Dictionary<string, object>
+    {
+        { "filePath", filePath },
+        { "userId", userId },
+        { "exp", DateTimeOffset.UtcNow.AddMinutes(400).ToUnixTimeSeconds() }
+    };
+            return JwtManager.Encode(payload);
+        }
+
+
+        #endregion
+
+        #region List Files Endpoint
+
+        [HttpGet("list-files")]
+        public async Task<IActionResult> ListFiles([FromQuery] string path)
+        {
+            try
+            {
+                var user = await GetAuthenticatedUserAsync();
+                if (user == null)
+                {
+                    return Unauthorized("User not found.");
+                }
+
+                var userFolderPath = GetUserFolderPath(user);
+                var fullPath = Path.GetFullPath(Path.Combine(userFolderPath, path ?? string.Empty));
+
+                Console.WriteLine($"User Folder Path: {userFolderPath}");
+                Console.WriteLine($"Constructed Full Path: {fullPath}");
+
+                if (!fullPath.StartsWith(userFolderPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    return BadRequest("Access to the specified directory is not allowed.");
+                }
+
+                if (System.IO.File.Exists(fullPath))
+                {
+                    var fileInfo = new FileInfo(fullPath);
+                    return Ok(new
+                    {
+                        Type = "File",
+                        Name = fileInfo.Name,
+                        Path = Path.GetRelativePath(userFolderPath, fullPath),
+                        Size = fileInfo.Length,
+                        LastModified = fileInfo.LastWriteTime
+                    });
+                }
+
+                if (Directory.Exists(fullPath))
+                {
+                    var directories = Directory.GetDirectories(fullPath)
+                        .Select(d => new
+                        {
+                            Name = Path.GetFileName(d),
+                            Path = Path.GetRelativePath(userFolderPath, d),
+                            Type = "Folder",
+                            Size = 0L, // Folders don't have a size
+                            LastModified = Directory.GetLastWriteTime(d)
+                        });
+
+                    var files = Directory.GetFiles(fullPath)
+                        .Select(f => new
+                        {
+                            Name = Path.GetFileName(f),
+                            Path = Path.GetRelativePath(userFolderPath, f),
+                            Type = "File",
+                            Size = new FileInfo(f).Length,
+                            LastModified = System.IO.File.GetLastWriteTime(f)
+                        });
+
+                    var items = directories.Concat(files);
+                    return Ok(new
+                    {
+                        Type = "Directory",
+                        CurrentPath = Path.GetRelativePath(userFolderPath, fullPath),
+                        Contents = items
+                    });
+                }
+
+                return NotFound("The specified file or directory does not exist.");
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Error listing files and directories: {ex.Message}");
+                return StatusCode(500, "An error occurred while retrieving the directory contents.");
+            }
+        }
+
+        #endregion
+
+        #region Download File Endpoint
+
+        [HttpGet("download")]
+        public async Task<IActionResult> DownloadFile([FromQuery] string path)
+        {
+            var user = await GetAuthenticatedUserAsync();
+            if (user == null)
+            {
+                return Unauthorized("User not found.");
+            }
+
+            var userFolderPath = GetUserFolderPath(user);
+            var filePath = Path.Combine(userFolderPath, path ?? string.Empty);
+
+            filePath = Path.GetFullPath(filePath);
+
+            if (!filePath.StartsWith(userFolderPath, StringComparison.OrdinalIgnoreCase))
+            {
+                return BadRequest("Invalid file path.");
+            }
+
+            if (!System.IO.File.Exists(filePath))
+            {
+                return NotFound("File does not exist.");
+            }
+
+            try
+            {
+                var memory = new MemoryStream();
+                using (var stream = new FileStream(filePath, FileMode.Open))
+                {
+                    await stream.CopyToAsync(memory);
+                }
+                memory.Position = 0;
+                return File(memory, GetContentType(filePath), Path.GetFileName(filePath));
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Error downloading file: {ex.Message}");
+                return StatusCode(500, "Internal server error during file download.");
+            }
+        }
+
+        #endregion
+
+        #region OnlyOffice Callback Endpoint
+        [HttpPost("save")]
+        [AllowAnonymous]
+        public async Task<IActionResult> SaveFile()
+        {
+            try
+            {
+                var payload = await new StreamReader(Request.Body).ReadToEndAsync();
+                Console.WriteLine($"Received Callback Payload: {payload}");
+
+                var callbackData = JsonConvert.DeserializeObject<CallbackRequest>(payload);
+
+                if (callbackData == null)
+                {
+                    Console.WriteLine("Invalid callback data.");
+                    return BadRequest(new { error = 1, message = "Invalid callback data." });
+                }
+
+                if (callbackData.Status == 2)
+                {
+                    Console.WriteLine("Document saved.");
+                    await ProcessSaveCallback(callbackData);
+                }
+                else if (callbackData.Status == 1)
+                {
+                    Console.WriteLine("Document editing started.");
+
+                }
+                else
+                {
+                    Console.WriteLine($"Unhandled status: {callbackData.Status}");
+                }
+
+                return Ok(new { error = 0 });
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Error in SaveFile: {ex.Message}");
+                return StatusCode(500, new { error = 1, message = $"Internal Server Error: {ex.Message}" });
+            }
+        }
+
+        private async Task ProcessSaveCallback(CallbackRequest callbackData)
+        {
+
+            string documentKey = callbackData.Key;
+
+            if (string.IsNullOrEmpty(documentKey))
+            {
+                Console.WriteLine("Document key is missing in callback data.");
+                throw new UnauthorizedAccessException("Document key is missing.");
+            }
+
+
+            if (!_memoryCache.TryGetValue(documentKey, out dynamic mapping))
+            {
+                Console.WriteLine("No mapping found for the provided key.");
+                throw new UnauthorizedAccessException("Invalid or expired key.");
+            }
+
+            string filePath = mapping.filePath;
+            int userId = mapping.userId;
+
+            Console.WriteLine($"filePath: {filePath}, userId: {userId}");
+
+
+            var fileContent = await FetchFileContentAsync(callbackData.Url);
+
+
+            var user = await _context.Users.Include(u => u.Company).FirstOrDefaultAsync(u => u.UserId == userId);
+            if (user == null)
+            {
+                throw new UnauthorizedAccessException("User not found.");
+            }
+
+            var userFolderPath = GetUserFolderPath(user);
+            var fullPath = Path.Combine(userFolderPath, filePath);
+
+            Directory.CreateDirectory(Path.GetDirectoryName(fullPath));
+            await System.IO.File.WriteAllBytesAsync(fullPath, fileContent);
+            Console.WriteLine($"File saved successfully: {fullPath}");
+
+
+            _memoryCache.Remove(documentKey);
+        }
+
+
+        private async Task<byte[]> FetchFileContentAsync(string fileUrl)
+        {
+            using var httpClient = new HttpClient();
+            return await httpClient.GetByteArrayAsync(fileUrl);
+        }
+
+
+
+
+        #endregion
+
+        #region Get File for OnlyOffice
+        [HttpGet("files/{*filePath}")]
+        [AllowAnonymous]
+        public async Task<IActionResult> GetFile(string filePath, [FromQuery] string token)
+        {
+            if (string.IsNullOrEmpty(token))
+            {
+                return Unauthorized("Token is missing.");
+            }
+
+
+            if (!JwtManager.ValidateToken(token, out var claims))
+            {
+                return Unauthorized("Invalid or expired token.");
+            }
+
+
+            if (!claims.TryGetValue("filePath", out var tokenFilePathObj) || !claims.TryGetValue("userId", out var userIdObj))
+            {
+                return Unauthorized("Invalid token.");
+            }
+
+            string tokenFilePath = tokenFilePathObj as string;
+            if (tokenFilePath != filePath)
+            {
+                return Unauthorized("Invalid token for the requested file.");
+            }
+
+            if (!int.TryParse(userIdObj.ToString(), out int userId))
+            {
+                return Unauthorized("Invalid user ID in token.");
+            }
+
+            var user = await _context.Users
+                .Include(u => u.Company)
+                .FirstOrDefaultAsync(u => u.UserId == userId);
+            if (user == null)
+            {
+                return Unauthorized("User not found for the given token.");
+            }
+
+            string rootPath = GetUserFolderPath(user);
+            string fullPath = Path.Combine(rootPath, filePath);
+
+            fullPath = Path.GetFullPath(fullPath);
+
+            if (!fullPath.StartsWith(rootPath, StringComparison.OrdinalIgnoreCase))
+            {
+                return BadRequest("Invalid file path.");
+            }
+
+            if (!System.IO.File.Exists(fullPath))
+            {
+                return NotFound("File not found.");
+            }
+
+            var contentType = GetContentType(fullPath);
+            return PhysicalFile(fullPath, contentType);
+        }
+
+
+
+        #endregion
+
+        #region Upload Files Endpoint
+
+        [HttpPost("upload")]
+        public async Task<IActionResult> UploadFiles(List<IFormFile> files)
+        {
+            if (files == null || files.Count == 0)
+            {
+                return BadRequest("No files uploaded.");
+            }
+
+            var user = await GetAuthenticatedUserAsync();
+            if (user == null)
+            {
+                return Unauthorized("User not found.");
+            }
+
+            var userFolderPath = GetUserFolderPath(user);
+
+            try
+            {
+                foreach (var file in files)
+                {
+                    var relativePath = Path.GetFileName(file.FileName);
+
+                    if (string.IsNullOrEmpty(relativePath))
+                    {
+                        return BadRequest("Invalid file path.");
+                    }
+
+                    var extension = Path.GetExtension(relativePath).ToLowerInvariant();
+                    if (!_allowedExtensions.Contains(extension))
+                    {
+                        return BadRequest($"File type '{extension}' is not allowed.");
+                    }
+
+                    var fullPath = Path.Combine(userFolderPath, relativePath);
+
+                    fullPath = Path.GetFullPath(fullPath);
+                    if (!fullPath.StartsWith(userFolderPath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return BadRequest("Invalid file path.");
+                    }
+
+                    var directory = Path.GetDirectoryName(fullPath);
+                    if (!Directory.Exists(directory))
+                    {
+                        Directory.CreateDirectory(directory);
+                    }
+
+                    using (var stream = new FileStream(fullPath, FileMode.Create))
+                    {
+                        await file.CopyToAsync(stream);
+                    }
+                }
+
+                return Ok(new { Message = "Files uploaded successfully." });
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Error uploading files: {ex.Message}");
+                return StatusCode(500, "Internal server error during file upload.");
+            }
+        }
+
+        #endregion
+
+        #region Create Folder Endpoint
+
+        [HttpPost("create-folder")]
+        public async Task<IActionResult> CreateFolder([FromBody] CreateFolderRequest request)
+        {
+            if (request == null || string.IsNullOrWhiteSpace(request.FolderName))
+            {
+                return BadRequest("Folder name is required.");
+            }
+
+            var user = await GetAuthenticatedUserAsync();
+            if (user == null)
+            {
+                return Unauthorized("User not found.");
+            }
+
+            var userFolderPath = GetUserFolderPath(user);
+
+            var newFolderPath = string.IsNullOrEmpty(request.Path)
+                ? Path.Combine(userFolderPath, request.FolderName)
+                : Path.Combine(userFolderPath, request.Path, request.FolderName);
+
+            newFolderPath = Path.GetFullPath(newFolderPath);
+
+            if (!newFolderPath.StartsWith(userFolderPath, StringComparison.OrdinalIgnoreCase))
+            {
+                return BadRequest("Invalid folder path.");
+            }
+
+            if (Directory.Exists(newFolderPath))
+            {
+                return BadRequest("Folder already exists.");
+            }
+
+            try
+            {
+                Directory.CreateDirectory(newFolderPath);
+                return Ok(new { Message = "Folder created successfully.", Path = Path.GetRelativePath(userFolderPath, newFolderPath) });
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Error creating folder: {ex.Message}");
+                return StatusCode(500, "Internal server error during folder creation.");
+            }
+        }
+
+        #endregion
+
+        #region Delete Folder Endpoint
+
+        [HttpPost("delete-folder")]
+        public async Task<IActionResult> DeleteFolder([FromBody] DeleteFolderRequest request)
+        {
+            if (request == null || string.IsNullOrWhiteSpace(request.Path))
+            {
+                return BadRequest("Folder path is required.");
+            }
+
+            var user = await GetAuthenticatedUserAsync();
+            if (user == null)
+            {
+                return Unauthorized("User not found.");
+            }
+
+            var userFolderPath = GetUserFolderPath(user);
+            var folderPath = Path.Combine(userFolderPath, request.Path);
+
+            folderPath = Path.GetFullPath(folderPath);
+
+            if (!folderPath.StartsWith(userFolderPath, StringComparison.OrdinalIgnoreCase))
+            {
+                return BadRequest("Invalid folder path.");
+            }
+
+            if (!Directory.Exists(folderPath))
+            {
+                return NotFound("Folder does not exist.");
+            }
+
+            try
+            {
+                Directory.Delete(folderPath, recursive: true);
+                return Ok(new { Message = "Folder deleted successfully.", Path = request.Path });
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Error deleting folder: {ex.Message}");
+                return StatusCode(500, "Internal server error during folder deletion.");
+            }
+        }
+
+        #endregion
+
+        #region Copy File Endpoint
+
+        [HttpPost("copy-file")]
+        public async Task<IActionResult> CopyFile([FromBody] FileOperationRequest request)
+        {
+            if (request == null || string.IsNullOrWhiteSpace(request.SourcePath) || string.IsNullOrWhiteSpace(request.DestinationPath))
+            {
+                return BadRequest("Source and destination paths are required.");
+            }
+
+            var user = await GetAuthenticatedUserAsync();
+            if (user == null)
+            {
+                return Unauthorized("User not found.");
+            }
+
+            var userFolderPath = GetUserFolderPath(user);
+
+            var sourceFilePath = Path.Combine(userFolderPath, request.SourcePath);
+            var destinationFilePath = Path.Combine(userFolderPath, request.DestinationPath);
+
+            sourceFilePath = Path.GetFullPath(sourceFilePath);
+            destinationFilePath = Path.GetFullPath(destinationFilePath);
+
+            if (!sourceFilePath.StartsWith(userFolderPath, StringComparison.OrdinalIgnoreCase) ||
+                !destinationFilePath.StartsWith(userFolderPath, StringComparison.OrdinalIgnoreCase))
+            {
+                return BadRequest("Invalid file path.");
+            }
+
+            if (!System.IO.File.Exists(sourceFilePath))
+            {
+                return NotFound("Source file does not exist.");
+            }
+
+            if (System.IO.File.Exists(destinationFilePath))
+            {
+                return BadRequest("Destination file already exists.");
+            }
+
+            try
+            {
+                System.IO.File.Copy(sourceFilePath, destinationFilePath);
+                return Ok(new { Message = "File copied successfully.", Path = Path.GetRelativePath(userFolderPath, destinationFilePath) });
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Error copying file: {ex.Message}");
+                return StatusCode(500, "Internal server error during file copy.");
+            }
+        }
+
+        #endregion
+
+        #region Delete File Endpoint
+
+        [HttpPost("delete-file")]
+        public async Task<IActionResult> DeleteFile([FromBody] DeleteFileRequest request)
+        {
+            if (request == null || string.IsNullOrWhiteSpace(request.Path))
+            {
+                return BadRequest("File path is required.");
+            }
+
+            var user = await GetAuthenticatedUserAsync();
+            if (user == null)
+            {
+                return Unauthorized("User not found.");
+            }
+
+            var userFolderPath = GetUserFolderPath(user);
+            var filePath = Path.Combine(userFolderPath, request.Path);
+
+            filePath = Path.GetFullPath(filePath);
+
+            if (!filePath.StartsWith(userFolderPath, StringComparison.OrdinalIgnoreCase))
+            {
+                return BadRequest("Invalid file path.");
+            }
+
+            if (!System.IO.File.Exists(filePath))
+            {
+                return NotFound("File does not exist.");
+            }
+
+            try
+            {
+                System.IO.File.Delete(filePath);
+                return Ok(new { Message = "File deleted successfully.", Path = Path.GetRelativePath(userFolderPath, filePath) });
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Error deleting file: {ex.Message}");
+                return StatusCode(500, "Internal server error during file deletion.");
+            }
+        }
+
+        #endregion
+
+        #region Move File Endpoint
+
+        [HttpPost("move-file")]
+        public async Task<IActionResult> MoveFile([FromBody] FileOperationRequest request)
+        {
+            if (request == null || string.IsNullOrWhiteSpace(request.SourcePath) || string.IsNullOrWhiteSpace(request.DestinationPath))
+            {
+                return BadRequest("Source and destination paths are required.");
+            }
+
+            var user = await GetAuthenticatedUserAsync();
+            if (user == null)
+            {
+                return Unauthorized("User not found.");
+            }
+
+            var userFolderPath = GetUserFolderPath(user);
+
+            var sourceFilePath = Path.Combine(userFolderPath, request.SourcePath);
+            var destinationFilePath = Path.Combine(userFolderPath, request.DestinationPath);
+
+            sourceFilePath = Path.GetFullPath(sourceFilePath);
+            destinationFilePath = Path.GetFullPath(destinationFilePath);
+
+            if (!sourceFilePath.StartsWith(userFolderPath, StringComparison.OrdinalIgnoreCase) ||
+                !destinationFilePath.StartsWith(userFolderPath, StringComparison.OrdinalIgnoreCase))
+            {
+                return BadRequest("Invalid file path.");
+            }
+
+            if (!System.IO.File.Exists(sourceFilePath))
+            {
+                return NotFound("Source file does not exist.");
+            }
+
+            if (System.IO.File.Exists(destinationFilePath))
+            {
+                return BadRequest("Destination file already exists.");
+            }
+
+            try
+            {
+                System.IO.File.Move(sourceFilePath, destinationFilePath);
+                return Ok(new { Message = "File moved successfully.", Path = Path.GetRelativePath(userFolderPath, destinationFilePath) });
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Error moving file: {ex.Message}");
+                return StatusCode(500, "Internal server error during file move.");
+            }
+        }
+
+        #endregion
+
+        #region Utility Methods
+
+        private string GetContentType(string path)
+        {
+            var provider = new FileExtensionContentTypeProvider();
+            if (!provider.TryGetContentType(path, out var contentType))
+            {
+                contentType = "application/octet-stream";
+            }
+            return contentType;
+        }
+
+        #endregion
+
+
+
+
+        #region Archive Files Endpoint
+
+        [HttpPost("archive-files")]
+        public async Task<IActionResult> ArchiveFiles([FromBody] ArchiveFilesRequest request)
+        {
+            if (request == null || request.FilePaths == null || request.FilePaths.Count == 0)
+            {
+                return BadRequest("File paths are required.");
+            }
+
+            var user = await GetAuthenticatedUserAsync();
+            if (user == null)
+            {
+                return Unauthorized("User not found.");
+            }
+
+            var userFolderPath = GetUserFolderPath(user);
+
+            try
+            {
+                var archiveName = string.IsNullOrWhiteSpace(request.ArchiveName)
+                    ? "archive.zip"
+                    : (request.ArchiveName.EndsWith(".zip") ? request.ArchiveName : request.ArchiveName + ".zip");
+
+                var archivePath = Path.Combine(userFolderPath, archiveName);
+
+                using (var archiveStream = new FileStream(archivePath, FileMode.Create))
+                using (var archive = new ZipArchive(archiveStream, ZipArchiveMode.Create))
+                {
+                    foreach (var filePath in request.FilePaths)
+                    {
+                        var fullFilePath = Path.Combine(userFolderPath, filePath);
+
+                        fullFilePath = Path.GetFullPath(fullFilePath);
+                        if (!fullFilePath.StartsWith(userFolderPath, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return BadRequest("Invalid file path.");
+                        }
+
+                        if (!System.IO.File.Exists(fullFilePath))
+                        {
+                            return NotFound($"File not found: {filePath}");
+                        }
+
+                        archive.CreateEntryFromFile(fullFilePath, Path.GetFileName(filePath), CompressionLevel.Optimal);
+                    }
+                }
+
+                return Ok(new { Message = "Files archived successfully.", ArchivePath = archiveName });
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Error archiving files: {ex.Message}");
+                return StatusCode(500, "Internal server error during file archiving.");
+            }
+        }
+
+
+
+        #endregion
+
+
+        #region Search Endpoint
+
+        [HttpGet("search")]
+        public async Task<IActionResult> SearchFiles([FromQuery] string query, [FromQuery] bool searchWithinFiles = false, [FromQuery] bool includeImages = false)
+        {
+            var user = await GetAuthenticatedUserAsync();
+            var userFolderPath = GetUserFolderPath(user);
+
+            Console.WriteLine($"Searching in folder: {userFolderPath} for query: {query}");
+
+            var files = Directory.GetFiles(userFolderPath, "*.*", SearchOption.AllDirectories);
+            var searchResults = new ConcurrentBag<string>();
+
+            Parallel.ForEach(files, file =>
+            {
+                var extension = Path.GetExtension(file).ToLower();
+                if (_allowedExtensions.Contains(extension))
+                {
+
+                    if (!searchWithinFiles && !includeImages)
+                    {
+                        if (FuzzyMatch(Path.GetFileName(file), query))
+                        {
+                            searchResults.Add(file);
+                        }
+                        return;
+                    }
+
+
+                    Console.WriteLine($"Processing file: {file}");
+
+                    string content = null;
+                    if (searchWithinFiles)
+                    {
+                        if (IsTextFile(extension))
+                        {
+                            content = System.IO.File.ReadAllText(file);
+                        }
+                        else if (IsPdfFile(extension))
+                        {
+                            content = ExtractTextFromPdf(file, includeImages);
+                        }
+                        else if (IsDocxFile(extension))
+                        {
+                            content = ExtractTextFromDocx(file, includeImages);
+                        }
+                        else if (IsPptxFile(extension))
+                        {
+                            content = ExtractTextFromPptx(file, includeImages);
+                        }
+                        else if (IsXlsxFile(extension))
+                        {
+                            content = ExtractTextFromXlsx(file, includeImages);
+                        }
+                    }
+
+                    if (includeImages && IsImageFile(extension))
+                    {
+                        content += ExtractTextFromImage(file);
+                    }
+
+                    if (content != null && FuzzyMatch(content, query))
+                    {
+                        searchResults.Add(file);
+                    }
+                }
+            });
+
+            Console.WriteLine($"Search results: {string.Join(", ", searchResults)}");
+
+            return Ok(searchResults);
+        }
+
+        private bool IsTextFile(string extension)
+        {
+            var textFileExtensions = new[] { ".txt" };
+            return textFileExtensions.Contains(extension);
+        }
+
+        private bool IsImageFile(string extension)
+        {
+            var imageFileExtensions = new[] { ".jpg", ".jpeg", ".png", ".bmp" };
+            return imageFileExtensions.Contains(extension);
+        }
+
+        private bool IsPdfFile(string extension)
+        {
+            return extension == ".pdf";
+        }
+
+        private bool IsDocxFile(string extension)
+        {
+            return extension == ".docx";
+        }
+
+        private bool IsPptxFile(string extension)
+        {
+            return extension == ".pptx";
+        }
+
+        private bool IsXlsxFile(string extension)
+        {
+            return extension == ".xlsx";
+        }
+
+        private bool FuzzyMatch(string content, string query)
+        {
+            var regex = new Regex(query, RegexOptions.IgnoreCase);
+            return regex.IsMatch(content);
+        }
+
+        private string ExtractTextFromImage(string imagePath)
+        {
+            string tessDataPath = Path.Combine(Directory.GetCurrentDirectory(), "tessdata");
+
+            if (!Directory.Exists(tessDataPath))
+            {
+                throw new DirectoryNotFoundException($"The tessdata directory was not found at path: {tessDataPath}");
+            }
+
+            using var engine = new TesseractEngine(tessDataPath, "eng", EngineMode.Default);
+            using var img = Pix.LoadFromFile(imagePath);
+            using var page = engine.Process(img);
+            return page.GetText();
+        }
+
+        private string ExtractTextFromPdf(string pdfPath, bool includeImages)
+        {
+            var pdf = PdfDocument.FromFile(pdfPath);
+            var text = pdf.ExtractAllText();
+
+            if (includeImages)
+            {
+                foreach (var image in pdf.ExtractAllImages())
+                {
+                    var tempImagePath = Path.GetTempFileName();
+                    image.SaveAs(tempImagePath);
+                    text += ExtractTextFromImage(tempImagePath);
+                    System.IO.File.Delete(tempImagePath);
+                }
+            }
+
+            return text;
+        }
+
+        private string ExtractTextFromDocx(string docxPath, bool includeImages)
+        {
+            var text = new StringBuilder();
+            using (var document = WordprocessingDocument.Open(docxPath, false))
+            {
+                var body = document.MainDocumentPart.Document.Body;
+                text.Append(body.InnerText);
+
+                if (includeImages)
+                {
+                    foreach (var imagePart in document.MainDocumentPart.ImageParts)
+                    {
+                        var tempImagePath = Path.GetTempFileName();
+                        using (var stream = imagePart.GetStream())
+                        using (var fileStream = new FileStream(tempImagePath, FileMode.Create, FileAccess.Write))
+                        {
+                            stream.CopyTo(fileStream);
+                        }
+                        text.Append(ExtractTextFromImage(tempImagePath));
+                        System.IO.File.Delete(tempImagePath);
+                    }
+                }
+            }
+            return text.ToString();
+        }
+
+        private string ExtractTextFromPptx(string pptxPath, bool includeImages)
+        {
+            var text = new StringBuilder();
+            using (var presentation = PresentationDocument.Open(pptxPath, false))
+            {
+                foreach (var slidePart in presentation.PresentationPart.SlideParts)
+                {
+                    foreach (var textElement in slidePart.Slide.Descendants<DocumentFormat.OpenXml.Drawing.Text>())
+                    {
+                        text.Append(textElement.Text);
+                    }
+
+                    if (includeImages)
+                    {
+                        foreach (var imagePart in slidePart.ImageParts)
+                        {
+                            var tempImagePath = Path.GetTempFileName();
+                            using (var stream = imagePart.GetStream())
+                            using (var fileStream = new FileStream(tempImagePath, FileMode.Create, FileAccess.Write))
+                            {
+                                stream.CopyTo(fileStream);
+                            }
+                            text.Append(ExtractTextFromImage(tempImagePath));
+                            System.IO.File.Delete(tempImagePath);
+                        }
+                    }
+                }
+            }
+            return text.ToString();
+        }
+
+        private string ExtractTextFromXlsx(string xlsxPath, bool includeImages)
+        {
+            var text = new StringBuilder();
+            using (var document = SpreadsheetDocument.Open(xlsxPath, false))
+            {
+                foreach (var sheet in document.WorkbookPart.Workbook.Sheets)
+                {
+                    var worksheetPart = (WorksheetPart)document.WorkbookPart.GetPartById(((Sheet)sheet).Id);
+                    foreach (var row in worksheetPart.Worksheet.Descendants<Row>())
+                    {
+                        foreach (var cell in row.Descendants<Cell>())
+                        {
+                            text.Append(cell.InnerText + " ");
+                        }
+                    }
+
+                    if (includeImages && worksheetPart.DrawingsPart != null)
+                    {
+                        foreach (var imagePart in worksheetPart.DrawingsPart.ImageParts)
+                        {
+                            var tempImagePath = Path.GetTempFileName();
+                            using (var stream = imagePart.GetStream())
+                            using (var fileStream = new FileStream(tempImagePath, FileMode.Create, FileAccess.Write))
+                            {
+                                stream.CopyTo(fileStream);
+                            }
+                            text.Append(ExtractTextFromImage(tempImagePath));
+                            System.IO.File.Delete(tempImagePath);
+                        }
+                    }
+                }
+            }
+            return text.ToString();
+        }
+        #endregion
+
+
+
+        #region docsummerize
+        [HttpGet("summarize")]
+        public async Task<IActionResult> SummarizeFile([FromQuery] string fileName)
+        {
+            var user = await GetAuthenticatedUserAsync();
+            var userFolderPath = GetUserFolderPath(user);
+            var filePath = Path.Combine(userFolderPath, fileName);
+
+            if (!System.IO.File.Exists(filePath))
+            {
+                return NotFound("File not found.");
+            }
+
+            string fileContent;
+            var extension = Path.GetExtension(filePath).ToLower();
+
+            if (IsTextFile(extension))
+            {
+                fileContent = await System.IO.File.ReadAllTextAsync(filePath);
+            }
+            else if (IsImageFile(extension))
+            {
+                fileContent = ExtractTextFromImage(filePath);
+            }
+            else if (IsPdfFile(extension))
+            {
+                fileContent = ExtractTextFromPdf(filePath, false);
+            }
+            else if (IsDocxFile(extension))
+            {
+                fileContent = ExtractTextFromDocx(filePath, false);
+            }
+            else if (IsPptxFile(extension))
+            {
+                fileContent = ExtractTextFromPptx(filePath, false);
+            }
+            else if (IsXlsxFile(extension))
+            {
+                fileContent = ExtractTextFromXlsx(filePath, false);
+            }
+            else
+            {
+                return BadRequest("Unsupported file type.");
+            }
+
+            var summary = await GetGeminiSummary(fileContent);
+            return Ok(summary);
+        }
+
+        private async Task<string> GetGeminiSummary(string text)
+        {
+            var apiKey = "AIzaSyAPqpI1NFDY7QmYF7JJUFLQ8lqPm7f-Lj0";
+            var url = $"https://generativelanguage.googleapis.com/v1/models/gemini-pro:generateContent?key={apiKey}";
+
+            using (var httpClient = new HttpClient())
+            {
+                var requestBody = new
+                {
+                    contents = new[]
+                    {
+                new
+                {
+                    parts = new[]
+                    {
+                        new { text = text }
+                    }
+                }
+            }
+                };
+
+                var content = new StringContent(JsonConvert.SerializeObject(requestBody), Encoding.UTF8, "application/json");
+                var response = await httpClient.PostAsync(url, content);
+
+                if (!response.IsSuccessStatusCode)
+                {
+                    throw new Exception($"Error calling Gemini API: {response.StatusCode} - {await response.Content.ReadAsStringAsync()}");
+                }
+
+                var responseContent = await response.Content.ReadAsStringAsync();
+                var result = JsonConvert.DeserializeObject<dynamic>(responseContent);
+
+                return result?.candidates?[0]?.content?.parts?[0]?.text ?? "No summary available.";
+            }
+        }
+
+    
+
+
+
+    #endregion
+
+
+
+
+
+
+    #region Enhanced File Sharing Endpoints
+
+    [HttpPost("share-file")]
+        public async Task<IActionResult> ShareFile([FromBody] FileShareRequest request)
+        {
+            if (request == null ||
+                string.IsNullOrWhiteSpace(request.FilePath) ||
+                request.SharedWithUserId <= 0 ||
+                request.AccessTypeId <= 0)
+            {
+                return BadRequest("Invalid sharing request parameters.");
+            }
+
+            var currentUser = await GetAuthenticatedUserAsync();
+            if (currentUser == null)
+            {
+                return Unauthorized("User not authenticated.");
+            }
+
+            // Validate file exists
+            var userFolderPath = GetUserFolderPath(currentUser);
+            var fullFilePath = Path.Combine(userFolderPath, request.FilePath);
+
+            if (!System.IO.File.Exists(fullFilePath))
+            {
+                return NotFound("File does not exist.");
+            }
+
+            // Validate access type exists
+            var accessType = await _context.AccessTypes
+                .FirstOrDefaultAsync(at => at.AccessTypeId == request.AccessTypeId);
+
+            if (accessType == null)
+            {
+                return BadRequest("Invalid access type.");
+            }
+
+            // Validate shared with user exists and is in the same company
+            var sharedWithUser = await _context.Users
+                .Include(u => u.Company)
+                .FirstOrDefaultAsync(u => u.UserId == request.SharedWithUserId);
+
+            if (sharedWithUser == null)
+            {
+                return BadRequest("Shared with user not found.");
+            }
+
+            // Ensure users are in the same company
+            if (currentUser.Company.CompanyId != sharedWithUser.Company.CompanyId)
+            {
+                return Forbid("Files can only be shared within the same company.");
+            }
+
+            // Check if file is already shared with this user
+            var existingSharing = await _context.FileSharings
+                .FirstOrDefaultAsync(fs =>
+                    fs.FilePath == request.FilePath &&
+                    fs.OwnerUserId == currentUser.UserId &&
+                    fs.SharedWithUserId == request.SharedWithUserId);
+
+            if (existingSharing != null)
+            {
+                return BadRequest("File is already shared with this user.");
+            }
+
+            // Create file sharing record
+            var fileSharing = new FileSharing
+            {
+                FilePath = request.FilePath,
+                OwnerUserId = currentUser.UserId,
+                SharedWithUserId = request.SharedWithUserId,
+                CreatedAt = DateTime.UtcNow,
+                ExpirationTime = request.ExpirationTime ??
+                    (accessType.RequiresTimeRestriction == true
+                        ? DateTime.UtcNow.AddDays(7)
+                        : (DateTime?)null)
+            };
+
+            _context.FileSharings.Add(fileSharing);
+            await _context.SaveChangesAsync();
+
+            // Create file access control
+            var fileAccessControl = new FileAccessControl
+            {
+                FileSharingId = fileSharing.FileSharingId,
+                AccessTypeId = request.AccessTypeId,
+                IsAllowed = true,
+                StartTime = request.StartTime ?? DateTime.UtcNow,
+                EndTime = fileSharing.ExpirationTime
+            };
+
+            _context.FileAccessControls.Add(fileAccessControl);
+            await _context.SaveChangesAsync();
+
+            return Ok(new
+            {
+                Message = "File shared successfully",
+                FileSharingId = fileSharing.FileSharingId
+            });
+        }
+
+        [HttpGet("shared-files")]
+        public async Task<IActionResult> GetSharedFiles()
+        {
+            var currentUser = await GetAuthenticatedUserAsync();
+            if (currentUser == null)
+            {
+                return Unauthorized("User not authenticated.");
+            }
+
+            var sharedFiles = await _context.FileSharings
+                .Where(fs => fs.SharedWithUserId == currentUser.UserId)
+                .Include(fs => fs.FileAccessControls)
+                .ThenInclude(fac => fac.AccessType)
+                .Select(fs => new
+                {
+                    FilePath = fs.FilePath,
+                    OwnerUsername = _context.Users
+                        .First(u => u.UserId == fs.OwnerUserId).Username,
+                    AccessType = fs.FileAccessControls.First().AccessType.AccessName,
+                    CreatedAt = fs.CreatedAt,
+                    ExpirationTime = fs.ExpirationTime,
+                    IsExpired = fs.ExpirationTime.HasValue && fs.ExpirationTime < DateTime.UtcNow
+                })
+                .ToListAsync();
+
+            return Ok(sharedFiles);
+        }
+
+        [HttpGet("can-access-file")]
+        public async Task<IActionResult> CanAccessFile([FromQuery] string filePath)
+        {
+            var currentUser = await GetAuthenticatedUserAsync();
+            if (currentUser == null)
+            {
+                return Unauthorized("User not authenticated.");
+            }
+
+            var now = DateTime.UtcNow;
+
+            var fileAccess = await _context.FileSharings
+                .Where(fs =>
+                    fs.SharedWithUserId == currentUser.UserId &&
+                    fs.FilePath == filePath)
+                .Include(fs => fs.FileAccessControls)
+                .ThenInclude(fac => fac.AccessType)
+                .FirstOrDefaultAsync();
+
+            if (fileAccess == null)
+            {
+                return Forbid("File not shared with you.");
+            }
+
+            var accessControl = fileAccess.FileAccessControls.FirstOrDefault();
+            if (accessControl == null)
+            {
+                return Forbid("No access control found.");
+            }
+
+            // Check time restrictions if applicable
+            if (accessControl.AccessType.RequiresTimeRestriction == true)
+            {
+                if (accessControl.StartTime > now ||
+                    (accessControl.EndTime.HasValue && accessControl.EndTime < now))
+                {
+                    return Forbid("Access time has expired.");
+                }
+            }
+
+            // Detailed access type handling
+            var accessDetails = GetAccessTypeDetails(accessControl.AccessType.AccessName);
+
+            return Ok(new
+            {
+                CanAccess = true,
+                AccessType = accessControl.AccessType.AccessName,
+                Permissions = accessDetails
+            });
+        }
+
+        [HttpDelete("revoke-sharing")]
+        public async Task<IActionResult> RevokeFileSharing([FromBody] RevokeShareRequest request)
+        {
+            if (request == null || string.IsNullOrWhiteSpace(request.FilePath) || request.SharedWithUserId <= 0)
+            {
+                return BadRequest("Invalid revoke request parameters.");
+            }
+
+            var currentUser = await GetAuthenticatedUserAsync();
+            if (currentUser == null)
+            {
+                return Unauthorized("User not authenticated.");
+            }
+
+            var fileSharing = await _context.FileSharings
+                .FirstOrDefaultAsync(fs =>
+                    fs.FilePath == request.FilePath &&
+                    fs.OwnerUserId == currentUser.UserId &&
+                    fs.SharedWithUserId == request.SharedWithUserId);
+
+            if (fileSharing == null)
+            {
+                return NotFound("Sharing record not found.");
+            }
+
+            // Remove associated access controls
+            var accessControls = await _context.FileAccessControls
+            .Where(fac => fac.FileSharingId == fileSharing.FileSharingId)
+                .ToListAsync();
+
+            _context.FileAccessControls.RemoveRange(accessControls);
+            _context.FileSharings.Remove(fileSharing);
+
+            await _context.SaveChangesAsync();
+
+            return Ok(new { Message = "File sharing revoked successfully." });
+        }
+
+        // Utility method to get access type details
+        private Dictionary<string, bool> GetAccessTypeDetails(string accessType)
+        {
+            return accessType switch
+            {
+                "NormalView" => new Dictionary<string, bool>
+                {
+                    ["download"] = true,
+                    ["print"] = true,
+                    ["edit"] = false
+                },
+                "StrictView" => new Dictionary<string, bool>
+                {
+                    ["download"] = false,
+                    ["print"] = false,
+                    ["edit"] = false
+                },
+                "Editor" => new Dictionary<string, bool>
+                {
+                    ["download"] = true,
+                    ["print"] = true,
+                    ["edit"] = true
+                },
+                "ViewOnce" => new Dictionary<string, bool>
+                {
+                    ["download"] = false,
+                    ["print"] = false,
+                    ["edit"] = false,
+                    ["viewOnce"] = true
+                },
+                "NormalViewTimeShared" => new Dictionary<string, bool>
+                {
+                    ["download"] = true,
+                    ["print"] = true,
+                    ["edit"] = false,
+                    ["timeRestricted"] = true
+                },
+                "StrictViewTimeShared" => new Dictionary<string, bool>
+                {
+                    ["download"] = false,
+                    ["print"] = false,
+                    ["edit"] = false,
+                    ["timeRestricted"] = true
+                },
+                _ => new Dictionary<string, bool>()
+            };
+        }
+
+        // Request models
+        public class FileShareRequest
+        {
+            public string FilePath { get; set; }
+            public int SharedWithUserId { get; set; }
+            public int AccessTypeId { get; set; }
+            public DateTime? StartTime { get; set; }
+            public DateTime? ExpirationTime { get; set; }
+        }
+
+        public class RevokeShareRequest
+        {
+            public string FilePath { get; set; }
+            public int SharedWithUserId { get; set; }
+        }
+    }
+
+
+
+}
+#endregion 
+
+
