@@ -42,12 +42,15 @@ namespace DocBox.Controllers
             ".pptx", ".ppt", ".odp", ".jpg", ".jpeg", ".png", ".bmp", ".gif"
         };
         private readonly IMemoryCache _memoryCache;
+        private readonly IConfiguration _configuration;
 
-        public FileController(DocboxContext context, IMemoryCache memoryCache)
+        public FileController(DocboxContext context, IMemoryCache memoryCache, IConfiguration configuration)
         {
             _context = context;
             _memoryCache = memoryCache;
+            _configuration = configuration;
         }
+
 
         #region Helper Methods
 
@@ -117,6 +120,24 @@ namespace DocBox.Controllers
             return !fileName.Contains("..") && !Path.GetInvalidFileNameChars().Any(c => fileName.Contains(c));
         }
 
+        #endregion
+
+
+        #region ListUsers Endpoint
+        [HttpGet("list-users")]
+        public async Task<IActionResult> ListUsers()
+        {
+            var users = await _context.Users
+                .Select(u => new
+                {
+                    u.UserId,
+                    u.Username,
+                    u.Email
+                })
+                .ToListAsync();
+
+            return Ok(users);
+        }
         #endregion
 
 
@@ -1456,7 +1477,7 @@ namespace DocBox.Controllers
 
         private async Task<string> GetGeminiSummary(string text)
         {
-            var apiKey = "AIzaSyAPqpI1NFDY7QmYF7JJUFLQ8lqPm7f-Lj0";
+            var apiKey = _configuration["GeminiApi:Key"];
             var url = $"https://generativelanguage.googleapis.com/v1/models/gemini-pro:generateContent?key={apiKey}";
 
             using (var httpClient = new HttpClient())
@@ -1490,26 +1511,24 @@ namespace DocBox.Controllers
             }
         }
 
-    
-
-
-
-    #endregion
 
 
 
 
+        #endregion
 
 
-    #region Enhanced File Sharing Endpoints
 
-    [HttpPost("share-file")]
-        public async Task<IActionResult> ShareFile([FromBody] FileShareRequest request)
+
+
+
+        #region Enhanced File Sharing Endpoints
+
+
+        [HttpPost("share-file")]
+        public async Task<IActionResult> ShareFile([FromBody] ShareFileRequest request)
         {
-            if (request == null ||
-                string.IsNullOrWhiteSpace(request.FilePath) ||
-                request.SharedWithUserId <= 0 ||
-                request.AccessTypeId <= 0)
+            if (request == null || string.IsNullOrWhiteSpace(request.FilePath) || request.SharedWithUsers == null || !request.SharedWithUsers.Any())
             {
                 return BadRequest("Invalid sharing request parameters.");
             }
@@ -1530,80 +1549,67 @@ namespace DocBox.Controllers
             }
 
             // Validate access type exists
-            var accessType = await _context.AccessTypes
-                .FirstOrDefaultAsync(at => at.AccessTypeId == request.AccessTypeId);
-
+            var accessType = await _context.AccessTypes.FirstOrDefaultAsync(at => at.AccessTypeId == request.AccessTypeId);
             if (accessType == null)
             {
                 return BadRequest("Invalid access type.");
             }
 
-            // Validate shared with user exists and is in the same company
-            var sharedWithUser = await _context.Users
-                .Include(u => u.Company)
-                .FirstOrDefaultAsync(u => u.UserId == request.SharedWithUserId);
-
-            if (sharedWithUser == null)
+            foreach (var sharedWithUserId in request.SharedWithUsers)
             {
-                return BadRequest("Shared with user not found.");
+                // Validate shared with user exists and is in the same company
+                var sharedWithUser = await _context.Users.Include(u => u.Company).FirstOrDefaultAsync(u => u.UserId == sharedWithUserId);
+                if (sharedWithUser == null)
+                {
+                    return BadRequest($"Shared with user {sharedWithUserId} not found.");
+                }
+
+                // Ensure users are in the same company
+                if (currentUser.Company.CompanyId != sharedWithUser.Company.CompanyId)
+                {
+                    return Forbid("Files can only be shared within the same company.");
+                }
+
+                // Check if file is already shared with this user
+                var existingSharing = await _context.FileSharings.FirstOrDefaultAsync(fs => fs.FilePath == request.FilePath && fs.OwnerUserId == currentUser.UserId && fs.SharedWithUserId == sharedWithUserId);
+                if (existingSharing != null)
+                {
+                    return BadRequest($"File is already shared with user {sharedWithUserId}.");
+                }
+
+                // Create file sharing record
+                var fileSharing = new FileSharing
+                {
+                    FilePath = request.FilePath,
+                    OwnerUserId = currentUser.UserId,
+                    SharedWithUserId = sharedWithUserId,
+                    CreatedAt = DateTime.UtcNow,
+                    ExpirationTime = accessType.RequiresTimeRestriction.GetValueOrDefault() ? request.ExpirationTime : (DateTime?)null
+                };
+
+                _context.FileSharings.Add(fileSharing);
+                await _context.SaveChangesAsync();
+
+                // Create file access control
+                var fileAccessControl = new FileAccessControl
+                {
+                    FileSharingId = fileSharing.FileSharingId,
+                    AccessTypeId = request.AccessTypeId,
+                    IsAllowed = true,
+                    StartTime = DateTime.UtcNow,
+                    EndTime = fileSharing.ExpirationTime
+                };
+
+                _context.FileAccessControls.Add(fileAccessControl);
             }
 
-            // Ensure users are in the same company
-            if (currentUser.Company.CompanyId != sharedWithUser.Company.CompanyId)
-            {
-                return Forbid("Files can only be shared within the same company.");
-            }
-
-            // Check if file is already shared with this user
-            var existingSharing = await _context.FileSharings
-                .FirstOrDefaultAsync(fs =>
-                    fs.FilePath == request.FilePath &&
-                    fs.OwnerUserId == currentUser.UserId &&
-                    fs.SharedWithUserId == request.SharedWithUserId);
-
-            if (existingSharing != null)
-            {
-                return BadRequest("File is already shared with this user.");
-            }
-
-            // Create file sharing record
-            var fileSharing = new FileSharing
-            {
-                FilePath = request.FilePath,
-                OwnerUserId = currentUser.UserId,
-                SharedWithUserId = request.SharedWithUserId,
-                CreatedAt = DateTime.UtcNow,
-                ExpirationTime = request.ExpirationTime ??
-                    (accessType.RequiresTimeRestriction == true
-                        ? DateTime.UtcNow.AddDays(7)
-                        : (DateTime?)null)
-            };
-
-            _context.FileSharings.Add(fileSharing);
             await _context.SaveChangesAsync();
 
-            // Create file access control
-            var fileAccessControl = new FileAccessControl
-            {
-                FileSharingId = fileSharing.FileSharingId,
-                AccessTypeId = request.AccessTypeId,
-                IsAllowed = true,
-                StartTime = request.StartTime ?? DateTime.UtcNow,
-                EndTime = fileSharing.ExpirationTime
-            };
-
-            _context.FileAccessControls.Add(fileAccessControl);
-            await _context.SaveChangesAsync();
-
-            return Ok(new
-            {
-                Message = "File shared successfully",
-                FileSharingId = fileSharing.FileSharingId
-            });
+            return Ok(new { Message = "File shared successfully" });
         }
 
-        [HttpGet("shared-files")]
-        public async Task<IActionResult> GetSharedFiles()
+        [HttpGet("sent-shared-files")]
+        public async Task<IActionResult> GetSentSharedFiles()
         {
             var currentUser = await GetAuthenticatedUserAsync();
             if (currentUser == null)
@@ -1612,23 +1618,52 @@ namespace DocBox.Controllers
             }
 
             var sharedFiles = await _context.FileSharings
-                .Where(fs => fs.SharedWithUserId == currentUser.UserId)
+                .Where(fs => fs.OwnerUserId == currentUser.UserId)
+                .Include(fs => fs.SharedWithUser)
                 .Include(fs => fs.FileAccessControls)
                 .ThenInclude(fac => fac.AccessType)
-                .Select(fs => new
-                {
-                    FilePath = fs.FilePath,
-                    OwnerUsername = _context.Users
-                        .First(u => u.UserId == fs.OwnerUserId).Username,
-                    AccessType = fs.FileAccessControls.First().AccessType.AccessName,
-                    CreatedAt = fs.CreatedAt,
-                    ExpirationTime = fs.ExpirationTime,
-                    IsExpired = fs.ExpirationTime.HasValue && fs.ExpirationTime < DateTime.UtcNow
-                })
                 .ToListAsync();
 
-            return Ok(sharedFiles);
+            var result = sharedFiles.Select(fs => new
+            {
+                FilePath = fs.FilePath,
+                FileName = Path.GetFileName(fs.FilePath),
+                AccessType = fs.FileAccessControls.FirstOrDefault()?.AccessType.AccessName,
+                Expire = fs.ExpirationTime,
+                SharedWith = fs.SharedWithUser.Username
+            });
+
+            return Ok(result);
         }
+
+        [HttpGet("received-shared-files")]
+        public async Task<IActionResult> GetReceivedSharedFiles()
+        {
+            var currentUser = await GetAuthenticatedUserAsync();
+            if (currentUser == null)
+            {
+                return Unauthorized("User not authenticated.");
+            }
+
+            var receivedFiles = await _context.FileSharings
+                .Where(fs => fs.SharedWithUserId == currentUser.UserId)
+                .Include(fs => fs.OwnerUser)
+                .Include(fs => fs.FileAccessControls)
+                .ThenInclude(fac => fac.AccessType)
+                .ToListAsync();
+
+            var result = receivedFiles.Select(fs => new
+            {
+                OwnerUsername = fs.OwnerUser.Username,
+                FilePath = fs.FilePath,
+                AccessType = fs.FileAccessControls.FirstOrDefault()?.AccessType.AccessName,
+                Created = fs.CreatedAt,
+                Expiry = fs.ExpirationTime
+            });
+
+            return Ok(result);
+        }
+
 
         [HttpGet("can-access-file")]
         public async Task<IActionResult> CanAccessFile([FromQuery] string filePath)
@@ -1768,12 +1803,11 @@ namespace DocBox.Controllers
         }
 
         // Request models
-        public class FileShareRequest
+        public class ShareFileRequest
         {
             public string FilePath { get; set; }
-            public int SharedWithUserId { get; set; }
+            public List<int> SharedWithUsers { get; set; }
             public int AccessTypeId { get; set; }
-            public DateTime? StartTime { get; set; }
             public DateTime? ExpirationTime { get; set; }
         }
 
@@ -1787,6 +1821,4 @@ namespace DocBox.Controllers
 
 
 }
-#endregion 
-
-
+#endregion
