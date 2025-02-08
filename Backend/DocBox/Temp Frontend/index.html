@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>DocBox</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="container">
+    <!-- Login Form -->
+    <div id="login-form">
+      <h2>Login</h2>
+      <input type="email" id="email" placeholder="Enter your email" required>
+      <input type="password" id="password" placeholder="Enter your password" required>
+      <button id="login-button">Login</button>
+      <p id="login-error" class="error"></p>
+    </div>
+
+    <!-- File Management -->
+    <div id="file-management" class="hidden">
+      <h2>File Management</h2>
+
+      <!-- Create File Section -->
+      <div>
+        <label for="file-type">File Type:</label>
+        <select id="file-type">
+          <option value="document">Document (.docx)</option>
+          <option value="excel">Excel (.xlsx)</option>
+          <option value="ppt">PowerPoint (.pptx)</option>
+        </select>
+        <input type="text" id="file-name" placeholder="Enter file name" required>
+        <button id="create-file-button">Create File</button>
+        <p id="create-file-error" class="error"></p>
+      </div>
+
+      <!-- Open File Section -->
+      <div>
+        <h3>Open File</h3>
+        <input type="text" id="open-file-name" placeholder="Enter file name (e.g., report.docx)" required>
+        <input type="text" id="open-file-path" placeholder="Enter folder path (optional)">
+        <button id="open-file-button">Open File</button>
+        <p id="open-file-error" class="error"></p>
+      </div>
+
+
+
+<!-- Open Shared File Section -->
+<!-- Open Shared File Section -->
+<div>
+  <h3>Open Shared File</h3>
+  <input type="number" id="file-sharing-id" placeholder="Enter File Sharing ID" required>
+  <button id="open-shared-file-button">Open Shared File</button>
+  <p id="open-shared-file-error" class="error"></p>
+</div>
+
+      <button id="logout-button">Logout</button>
+    </div>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>

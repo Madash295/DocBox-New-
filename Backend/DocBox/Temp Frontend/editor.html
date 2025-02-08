@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>DocBox Editor with History</title>
+  <script src="http://localhost:80/web-apps/apps/api/documents/api.js"></script> <!-- OnlyOffice API -->
+  <style>
+    body, html {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+    }
+    #onlyoffice-editor {
+      width: 100%;
+      height: 100%;
+    }
+  </style>
+</head>
+<body>
+  <div id="onlyoffice-editor"></div>
+  <script>
+
+  const authToken = localStorage.getItem("authToken") || token;
+    // Extract query parameters from the URL
+    const urlParams = new URLSearchParams(window.location.search);
+    const token = urlParams.get('token');
+    const documentData = JSON.parse(decodeURIComponent(urlParams.get('documentData')));
+
+    // Include the token in the document data
+    documentData.token = token;
+
+    // Define the onRequestHistory event handler
+    function onRequestHistory(event) {
+  console.log("onRequestHistory triggered", event.data);
+
+  const documentUrl = documentData.document.url;
+  const url = new URL(documentUrl);
+  const relativeFilePath = decodeURIComponent(url.pathname.split('/').pop());
+
+  fetch(`http://localhost:5235/api/File/history?filePath=${encodeURIComponent(relativeFilePath)}`, {
+    method: "GET",
+    headers: {
+      "Authorization": `Bearer ${authToken}`,
+    },
+  })
+  .then(response => response.json())
+  .then(historyData => {
+    console.log("History Data:", historyData);
+
+    const formattedHistory = {
+      currentVersion: historyData.currentVersion,
+      history: historyData.history.map(version => ({
+        created: version.created,
+        key: version.key,
+        user: {
+          id: version.user.id,
+          name: version.user.name,
+        },
+        version: version.version || historyData.currentVersion, // ✅ Ensure version is not undefined
+        changesUrl: version.changesUrl || null, // ✅ Pass changes URL
+      })),
+    };
+
+    event.data = formattedHistory;
+    docEditor.refreshHistory(formattedHistory);
+  })
+  .catch(error => {
+    console.error("Error fetching or processing history:", error);
+  });
+}
+
+
+//history data
+
+function onRequestHistoryData(event) {
+  console.log("onRequestHistoryData triggered", event.data);
+
+  if (!event.data.version || isNaN(event.data.version)) {
+    console.error("Invalid version number:", event.data.version);
+    return;
+  }
+
+  // ✅ Extract only the filename, not the full URL
+  const documentUrl = documentData.document.url;
+  const url = new URL(documentUrl);
+  const relativeFilePath = decodeURIComponent(url.pathname.split('/').pop());
+
+  fetch(`http://localhost:5235/api/File/history-data?filePath=${encodeURIComponent(relativeFilePath)}&version=${event.data.version}`, {
+    method: "GET",
+    headers: {
+      "Authorization": `Bearer ${authToken}`,
+    },
+  })
+  .then(response => {
+    if (!response.ok) {
+      throw new Error(`Server error: ${response.status} ${response.statusText}`);
+    }
+    return response.json();
+  })
+  .then(versionData => {
+    console.log("Version Data:", versionData);
+
+    docEditor.setHistoryData({
+      changesUrl: versionData.changesUrl || null, // ✅ Pass changesUrl for highlighting
+      fileType: documentData.document.fileType,
+      key: versionData.key,
+      previous: {
+        fileType: documentData.document.fileType,
+        key: versionData.previousKey,
+        url: versionData.previousUrl,
+      },
+      token: token,
+      url: documentData.document.url,
+      version: versionData.version,
+    });
+  })
+  .catch(error => {
+    console.error("Error fetching or processing history data:", error);
+  });
+}
+
+
+
+  // on restore
+
+  function onRequestRestore(event) {
+  console.log("onRequestRestore triggered", event.data);
+
+  const version = event.data.version;
+  const filePath = documentData.document.url.split("?")[0]; // Extract file path
+  const baseUrl = "http://localhost:5235"; // Replace with actual backend URL
+  const authToken = localStorage.getItem("authToken");
+
+  fetch(`${baseUrl}/api/File/restore-version?filePath=${encodeURIComponent(filePath)}&version=${version}`, {
+    method: "POST",
+    headers: {
+      "Authorization": `Bearer ${authToken}`,
+      "Content-Type": "application/json",
+    },
+  })
+    .then((response) => {
+      if (!response.ok) {
+        throw new Error(`Error restoring version: ${response.statusText}`);
+      }
+      return response.json();
+    })
+    .then((restoredData) => {
+      console.log("Version restored:", restoredData);
+      
+      // ✅ Refresh the document history in OnlyOffice
+      docEditor.refreshHistory({
+        currentVersion: restoredData.currentVersion,
+        history: restoredData.history,
+      });
+
+      alert("File version restored successfully!");
+    })
+    .catch((error) => {
+      console.error("Error restoring version:", error);
+      alert("Failed to restore file version.");
+    });
+}
+
+
+function onRequestHistoryClose() {
+  document.location.reload()
+}
+
+
+
+
+    // Initialize OnlyOffice Editor with the onRequestHistory event
+    const docEditor = new DocsAPI.DocEditor("onlyoffice-editor", {
+      ...documentData,
+      events: {
+        onRequestHistory: onRequestHistory,
+        onRequestHistoryData:onRequestHistoryData,
+        onRequestRestore: onRequestRestore,
+        onRequestHistoryClose:onRequestHistoryClose,
+
+      },
+    });
+  </script>
+</body>
+</html>

@@ -6,10 +6,10 @@
         public string Url { get; set; }
         public string Key { get; set; }
         public string Token { get; set; }
-
-       
         public List<string> Users { get; set; }
         public List<Action> Actions { get; set; }
+
+        public string ChangesUrl { get; set; }
     }
 
     public class Action

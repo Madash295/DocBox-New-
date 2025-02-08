@@ -23,11 +23,13 @@ public partial class DocboxContext : DbContext
 
     public virtual DbSet<FileSharing> FileSharings { get; set; }
 
+    public virtual DbSet<FileVersion> FileVersions { get; set; }
+
     public virtual DbSet<OtpRecord> OtpRecords { get; set; }
 
     public virtual DbSet<User> Users { get; set; }
 
-   
+  
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         modelBuilder.Entity<AccessType>(entity =>
@@ -105,6 +107,19 @@ public partial class DocboxContext : DbContext
                 .HasForeignKey(d => d.SharedWithUserId)
                 .OnDelete(DeleteBehavior.ClientSetNull)
                 .HasConstraintName("FK__FileShari__Share__2645B050");
+        });
+
+        modelBuilder.Entity<FileVersion>(entity =>
+        {
+            entity.HasKey(e => e.Id).HasName("PK__FileVers__3214EC072A452F12");
+
+            entity.Property(e => e.Created).HasColumnType("datetime");
+            entity.Property(e => e.FilePath).HasMaxLength(255);
+
+            entity.HasOne(d => d.User).WithMany(p => p.FileVersions)
+                .HasForeignKey(d => d.UserId)
+                .OnDelete(DeleteBehavior.ClientSetNull)
+                .HasConstraintName("FK_User");
         });
 
         modelBuilder.Entity<OtpRecord>(entity =>

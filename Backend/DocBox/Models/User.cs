@@ -24,4 +24,6 @@ public partial class User
     public virtual ICollection<FileSharing> FileSharingOwnerUsers { get; set; } = new List<FileSharing>();
 
     public virtual ICollection<FileSharing> FileSharingSharedWithUsers { get; set; } = new List<FileSharing>();
+
+    public virtual ICollection<FileVersion> FileVersions { get; set; } = new List<FileVersion>();
 }
