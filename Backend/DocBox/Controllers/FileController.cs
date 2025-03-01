@@ -24,6 +24,7 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using FileSharing = DocBox.Models.FileSharing;
 using System.Collections.Concurrent;
+using Microsoft.AspNetCore.Cors;
 
 
 
@@ -31,6 +32,7 @@ namespace DocBox.Controllers
 {
     [Route("api/[controller]")]
     [ApiController]
+    [EnableCors("AllowAll")]
     [Authorize]
     public class FileController : ControllerBase
     {
@@ -92,18 +94,30 @@ namespace DocBox.Controllers
             return userFolderPath;
         }
 
-        private string GenerateDocumentKey(string fullPath)
-        {
-            // Get the last write time ticks of the file
-            var lastWriteTicks = System.IO.File.Exists(fullPath)
-                ? System.IO.File.GetLastWriteTimeUtc(fullPath).Ticks
-                : DateTime.UtcNow.Ticks;
+        //private string GenerateDocumentKey(string fullPath,int ownerId)
+        //{
 
-            // Combine the file path and timestamp to generate a unique key
-            var keyString = $"{fullPath}_{lastWriteTicks}";
+        //    //return Convert.ToBase64String(Encoding.UTF8.GetBytes(fullPath));
+        //    //// Get the last write time ticks of the file
+        //    //var lastWriteTicks = System.IO.File.Exists(fullPath)
+        //    //    ? System.IO.File.GetLastWriteTimeUtc(fullPath).Ticks
+        //    //    : DateTime.UtcNow.Ticks;
+
+        //    //// Combine the file path and timestamp to generate a unique key
+        //    //var keyString = $"{fullPath}_{lastWriteTicks}";
+        //    //return Convert.ToBase64String(Encoding.UTF8.GetBytes(keyString));
+
+           
+        //        var keyString = $"{ownerId}_{fullPath}";
+        //        return Convert.ToBase64String(Encoding.UTF8.GetBytes(keyString));
+            
+        //}
+
+        private string GenerateDocumentKey(string fullPath, int ownerId, int version)
+        {
+            var keyString = $"{ownerId}_{fullPath}_{version}";
             return Convert.ToBase64String(Encoding.UTF8.GetBytes(keyString));
         }
-
 
         private string? GetFileType(string extension)
         {
@@ -156,7 +170,6 @@ namespace DocBox.Controllers
 
 
         #region Create File Endpoint
-
         [HttpPost("create-file")]
         public async Task<IActionResult> CreateFile([FromBody] CreateFileRequest request)
         {
@@ -164,7 +177,6 @@ namespace DocBox.Controllers
             {
                 return BadRequest("Invalid request data.");
             }
-
 
             var fileExtension = request.FileType.ToLower() switch
             {
@@ -176,18 +188,16 @@ namespace DocBox.Controllers
 
             if (fileExtension == null)
             {
-                return BadRequest("Unsupported file type. Allowed types are: document, excel, ppt.");
+                return BadRequest("Unsupported file type. Allowed types: document, excel, ppt.");
             }
 
-            // Sanitize FileName
             var sanitizedFileName = Path.GetFileNameWithoutExtension(request.FileName);
             if (string.IsNullOrEmpty(sanitizedFileName))
             {
                 return BadRequest("Invalid file name.");
             }
 
-            sanitizedFileName = sanitizedFileName + fileExtension;
-
+            sanitizedFileName += fileExtension;
             if (!IsValidFileName(sanitizedFileName))
             {
                 return BadRequest("Invalid file name.");
@@ -200,12 +210,9 @@ namespace DocBox.Controllers
             }
 
             var userFolderPath = GetUserFolderPath(user);
-
-
             var targetDirectory = string.IsNullOrEmpty(request.Path)
                 ? userFolderPath
                 : Path.Combine(userFolderPath, request.Path);
-
 
             targetDirectory = Path.GetFullPath(targetDirectory);
             if (!targetDirectory.StartsWith(userFolderPath, StringComparison.OrdinalIgnoreCase))
@@ -213,15 +220,12 @@ namespace DocBox.Controllers
                 return BadRequest("Invalid path specified.");
             }
 
-
             if (!Directory.Exists(targetDirectory))
             {
                 Directory.CreateDirectory(targetDirectory);
             }
 
             var fullPath = Path.Combine(targetDirectory, sanitizedFileName);
-
-
             if (System.IO.File.Exists(fullPath))
             {
                 return BadRequest("A file with the same name already exists.");
@@ -229,11 +233,39 @@ namespace DocBox.Controllers
 
             try
             {
+                using (var stream = new FileStream(fullPath, FileMode.CreateNew)) { }
 
-                using (var stream = new FileStream(fullPath, FileMode.CreateNew))
+                // ✅ Create versions folder
+                var versionFolder = Path.Combine(userFolderPath, "versions", Path.GetFileNameWithoutExtension(sanitizedFileName));
+                Directory.CreateDirectory(versionFolder);
+
+                // ✅ Save initial .bak backup (Version 1)
+                var versionedFilePath = Path.Combine(versionFolder, "1.bak");
+                System.IO.File.Copy(fullPath, versionedFilePath, true);
+
+                // ✅ Create an empty changes.zip file
+                var changesZipPath = Path.Combine(versionFolder, "1-changes.zip");
+                using (var zip = ZipFile.Open(changesZipPath, ZipArchiveMode.Create)) { }
+
+                Console.WriteLine($"Empty changes.zip created: {changesZipPath}");
+
+                var documentKey = GenerateDocumentKey(fullPath,user.UserId,1);
+                var keyFilePath = Path.Combine(versionFolder, "1-key.txt");
+                System.IO.File.WriteAllText(keyFilePath, documentKey);
+                Console.WriteLine($"Document key saved: {keyFilePath}");
+
+                // ✅ Store in database
+                var newVersion = new Models.FileVersion
                 {
+                    FilePath = sanitizedFileName,
+                    Version = 1,
+                    Created = DateTime.UtcNow,
+                    Content = await System.IO.File.ReadAllBytesAsync(fullPath),
+                    UserId = user.UserId
+                };
 
-                }
+                _context.FileVersions.Add(newVersion);
+                await _context.SaveChangesAsync();
 
                 return Ok(new { Message = "File created successfully.", FilePath = Path.GetRelativePath(userFolderPath, fullPath) });
             }
@@ -243,6 +275,9 @@ namespace DocBox.Controllers
                 return StatusCode(500, "Internal server error during file creation.");
             }
         }
+
+
+
 
         #endregion
 
@@ -288,14 +323,17 @@ namespace DocBox.Controllers
 
                 var hostUrl = $"{Request.Scheme}://{Request.Host}";
 
+                var latestVersion = await _context.FileVersions
+            .Where(v => v.FilePath == fileInfo.Name)
+            .MaxAsync(v => (int?)v.Version) ?? 1;
+                var documentKey = GenerateDocumentKey(fullPath, user.UserId, latestVersion);
 
-                var documentKey = GenerateDocumentKey(path);
 
 
                 var cacheEntryOptions = new MemoryCacheEntryOptions()
                     .SetAbsoluteExpiration(TimeSpan.FromMinutes(15));
 
-                _memoryCache.Set(documentKey, new { userId = user.UserId, filePath = path }, cacheEntryOptions);
+                _memoryCache.Set(documentKey, new { userId = user.UserId, filePath = path ,ownerId=user.UserId,version=latestVersion}, cacheEntryOptions);
 
 
                 var downloadToken = GenerateDownloadToken(path, user.UserId);
@@ -305,6 +343,7 @@ namespace DocBox.Controllers
                     ["fileType"] = fileType,
                     ["key"] = documentKey, // Use the generated key
                     ["title"] = fileInfo.Name,
+                    ["filePath"] = path,
                     ["url"] = $"{hostUrl}/api/File/files/{Uri.EscapeDataString(path)}?token={downloadToken}",
                     ["permissions"] = new Dictionary<string, object>
                     {
@@ -457,14 +496,22 @@ namespace DocBox.Controllers
 
                 // Generate secure access tokens
                 var hostUrl = $"{Request.Scheme}://{Request.Host}";
-                var documentKey = GenerateDocumentKey(fileAccess.FilePath);
+
+
+                var latestVersion = await _context.FileVersions
+           .Where(v => v.FilePath == fileAccess.FilePath && v.UserId == fileAccess.OwnerUserId)
+           .MaxAsync(v => (int?)v.Version) ?? 1;
+
+                // Generate version-specific key
+                var documentKey = GenerateDocumentKey(fullPath, fileAccess.OwnerUserId, latestVersion);
 
                 // Store in cache with expiration
                 _memoryCache.Set(documentKey, new
                 {
                     userId = currentUser.UserId,
                     filePath = fileAccess.FilePath,
-                    ownerId = owner.UserId
+                    ownerId = owner.UserId,
+                    version = latestVersion
                 }, TimeSpan.FromMinutes(15));
 
                 // Generate download token
@@ -544,6 +591,7 @@ namespace DocBox.Controllers
 
 
         #region FileVersion  Endpoint
+       
       [HttpGet("history")]
         public async Task<IActionResult> GetFileHistory([FromQuery] string filePath)
         {
@@ -578,6 +626,8 @@ namespace DocBox.Controllers
                         changesUrl = hasChanges
                             ? $"{Request.Scheme}://{Request.Host}/api/File/changes?filePath={Uri.EscapeDataString(changesFile)}"
                             : null
+
+
                     };
                 })
                 .ToList();
@@ -586,57 +636,137 @@ namespace DocBox.Controllers
         }
 
 
-
         [HttpGet("history-data")]
         public async Task<IActionResult> GetFileHistoryData([FromQuery] string filePath, [FromQuery] int version)
         {
             if (string.IsNullOrWhiteSpace(filePath) || version <= 0)
             {
-                return BadRequest("Invalid file path or version number.");
+                return BadRequest("Invalid file path or version.");
             }
 
             var user = await GetAuthenticatedUserAsync();
-            if (user == null) return Unauthorized("User not found.");
-
-            // ✅ Extract only the filename if filePath is a URL
-            var fileName = Path.GetFileName(new Uri(filePath).AbsolutePath);
-            if (string.IsNullOrEmpty(fileName))
-            {
-                return BadRequest("Invalid file path.");
-            }
+            if (user == null) return Unauthorized("User not authenticated.");
 
             var userFolderPath = GetUserFolderPath(user);
-            var versionFolder = Path.Combine(userFolderPath, "versions", Path.GetFileNameWithoutExtension(fileName));
+            var versionFolder = Path.Combine(userFolderPath, "versions", Path.GetFileNameWithoutExtension(filePath));
 
             if (!Directory.Exists(versionFolder))
             {
-                return NotFound("No version history found.");
+                return NotFound("Version folder does not exist.");
             }
 
-            var versionFile = Directory.GetFiles(versionFolder, "*.bak")
-                .OrderBy(f => f)
-                .ElementAtOrDefault(version - 1);
+            // Get numerically ordered versions
+            var versionFiles = Directory.GetFiles(versionFolder, "*.bak")
+                .Select(f => new
+                {
+                    Path = f,
+                    Number = int.Parse(Path.GetFileNameWithoutExtension(f))
+                })
+                .OrderBy(v => v.Number)
+                .ToList();
 
-            if (string.IsNullOrEmpty(versionFile) || !System.IO.File.Exists(versionFile))
+            var currentVersion = versionFiles.FirstOrDefault(v => v.Number == version);
+            if (currentVersion == null) return NotFound("Version not found.");
+
+            // Build changes URL
+            string changesUrl = null;
+            var changesPath = Path.Combine(versionFolder, $"{version}-changes.zip");
+            if (System.IO.File.Exists(changesPath))
             {
-                return NotFound("Requested version not found.");
+                changesUrl = $"{Request.Scheme}://{Request.Host}/api/File/changes?filePath=" +
+                            Uri.EscapeDataString(changesPath);
             }
 
-            
-            string changesFile = Path.Combine(versionFolder, $"{version}-changes.zip");
-            string changesUrl = System.IO.File.Exists(changesFile)? $"{Request.Scheme}://{Request.Host}/api/File/changes?filePath={Uri.EscapeDataString(changesFile)}" : null;
+            // Previous version data
+            string previousKey = null;
+            string previousUrl = null;
+            var previousVersion = versionFiles.LastOrDefault(v => v.Number < version);
+            if (previousVersion != null)
+            {
+                var previousKeyPath = Path.Combine(versionFolder, $"{previousVersion.Number}-key.txt");
+                if (System.IO.File.Exists(previousKeyPath))
+                {
+                    previousKey = await System.IO.File.ReadAllTextAsync(previousKeyPath);
+                }
+                else
+                {
+                    previousKey = previousVersion.Number.ToString(); // Ensure a valid key format
+                }
+                // Generate previous version URL
+
+
+                var token = GenerateDownloadToken(filePath, user.UserId);
+                previousUrl = $"{Request.Scheme}://{Request.Host}/api/File/previous-version" +
+                    $"?documentPath={Uri.EscapeDataString(filePath)}" +
+                    $"&version={previousVersion.Number}" +
+                    $"&token={token}";
+
+            }
 
             return Ok(new
             {
-                key = Path.GetFileName(versionFile),
-                fileType = Path.GetExtension(versionFile).TrimStart('.'),
-                changesUrl = changesUrl,
-                version = version,
-                previousKey = version > 1 ? Path.GetFileName(Directory.GetFiles(versionFolder, "*.bak").OrderBy(f => f).ElementAtOrDefault(version - 2)) : null,
-                previousUrl = version > 1 ? $"{Request.Scheme}://{Request.Host}/api/File/files/{Uri.EscapeDataString(fileName)}?version={version - 1}" : null
+                key = Path.GetFileName(currentVersion.Path),
+                fileType = Path.GetExtension(currentVersion.Path).TrimStart('.'),
+                changesUrl,
+                version = currentVersion.Number,
+                previousKey,
+                previousUrl
             });
         }
 
+        [HttpGet("previous-version")]
+        [AllowAnonymous]
+        public async Task<IActionResult> GetPreviousVersion(
+     [FromQuery] string documentPath,  // Original document path (e.g., "documents/report.docx")
+     [FromQuery] int version,
+     [FromQuery] string token)
+        {
+            try
+            {
+                // Validate inputs
+                if (string.IsNullOrWhiteSpace(documentPath)) return BadRequest("Document path required");
+                if (version <= 0) return BadRequest("Invalid version number");
+                if (string.IsNullOrWhiteSpace(token)) return Unauthorized("Missing token");
+
+                // Validate token
+                if (!JwtManager.ValidateToken(token, out var claims))
+                    return Unauthorized("Invalid or expired token");
+
+                // Verify claims match requested document
+                if (!claims.TryGetValue("filePath", out var tokenPath) ||
+                    !claims.TryGetValue("userId", out var userId) ||
+                    tokenPath.ToString() != documentPath)
+                {
+                    return Unauthorized("Token doesn't match document");
+                }
+
+                // Get user with company info
+                var user = await _context.Users
+                    .Include(u => u.Company)
+                    .FirstOrDefaultAsync(u => u.UserId == int.Parse(userId.ToString()));
+
+                if (user?.Company == null) return Unauthorized("Invalid user account");
+
+                // Construct version path from original document path
+                var userFolder = GetUserFolderPath(user);
+                var versionFolder = Path.Combine(
+                    userFolder,
+                    "versions",
+                    Path.GetFileNameWithoutExtension(documentPath));
+
+                var versionFile = Path.Combine(versionFolder, $"{version}.bak");
+
+                if (!System.IO.File.Exists(versionFile))
+                    return NotFound($"Version {version} not found for {documentPath}");
+
+                return PhysicalFile(versionFile, GetContentType(documentPath));
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Version retrieval error: {ex}");
+                return StatusCode(500, "Internal server error");
+            }
+        }
 
         [HttpPost("restore-version")]
         public async Task<IActionResult> RestoreVersion([FromQuery] string filePath, [FromQuery] int version)
@@ -644,7 +774,7 @@ namespace DocBox.Controllers
             var user = await GetAuthenticatedUserAsync();
             if (user == null) return Unauthorized("User not found.");
 
-            var fileName = Path.GetFileName(new Uri(filePath).AbsolutePath);
+            var fileName = Path.GetFileName(filePath);
             if (string.IsNullOrEmpty(fileName))
             {
                 return BadRequest("Invalid file path.");
@@ -659,19 +789,19 @@ namespace DocBox.Controllers
                 return NotFound("No version history found.");
             }
 
-            var versionFile = Directory.GetFiles(versionFolder, "*.bak")
-                .OrderBy(f => f)
-                .ElementAtOrDefault(version - 1);
+            var versionFile = Path.Combine(versionFolder, $"{version}.bak");
 
-            if (string.IsNullOrEmpty(versionFile) || !System.IO.File.Exists(versionFile))
+            if (!System.IO.File.Exists(versionFile))
             {
                 return NotFound("Requested version not found.");
             }
 
+            // ✅ Restore version content
             System.IO.File.Copy(versionFile, fullFilePath, true);
             Console.WriteLine($"File restored to version {version}: {fullFilePath}");
 
-            var latestVersion = await _context.FileVersions
+            // ✅ Create a new version entry
+            int latestVersion = await _context.FileVersions
                 .Where(v => v.FilePath == fileName)
                 .MaxAsync(v => (int?)v.Version) ?? 0;
 
@@ -694,6 +824,8 @@ namespace DocBox.Controllers
                 history = await GetFileHistoryList(fileName, userFolderPath)
             });
         }
+
+
 
 
 
@@ -724,6 +856,7 @@ namespace DocBox.Controllers
         }
 
         [HttpGet("changes")]
+        [AllowAnonymous]
         public IActionResult GetChangesFile([FromQuery] string filePath)
         {
             if (string.IsNullOrWhiteSpace(filePath))
@@ -731,24 +864,26 @@ namespace DocBox.Controllers
                 return BadRequest("Invalid file path.");
             }
 
-          
+           
             string decodedPath = Uri.UnescapeDataString(filePath);
+            Console.WriteLine($"Decoded changes file path: {decodedPath}");
 
+           
             if (!System.IO.File.Exists(decodedPath))
             {
+                Console.WriteLine($"Changes file not found at path: {decodedPath}");
                 return NotFound("Changes file not found.");
             }
 
+           
             var memory = new MemoryStream();
             using (var stream = new FileStream(decodedPath, FileMode.Open, FileAccess.Read))
             {
                 stream.CopyTo(memory);
             }
             memory.Position = 0;
-
             string contentType = "application/zip";
             string fileName = Path.GetFileName(decodedPath);
-
             return File(memory, contentType, fileName);
         }
 
@@ -925,7 +1060,6 @@ namespace DocBox.Controllers
                 else if (callbackData.Status == 1)
                 {
                     Console.WriteLine("Document editing started.");
-
                 }
                 else
                 {
@@ -943,75 +1077,100 @@ namespace DocBox.Controllers
 
         private async Task ProcessSaveCallback(CallbackRequest callbackData)
         {
-            string documentKey = callbackData.Key;
-            if (string.IsNullOrEmpty(documentKey))
+            try
             {
-                throw new UnauthorizedAccessException("Document key is missing.");
+                if (callbackData == null || string.IsNullOrEmpty(callbackData.Key))
+                {
+                    Console.WriteLine("Invalid callback data: missing document key.");
+                    return;
+                }
+
+                if (!_memoryCache.TryGetValue(callbackData.Key, out dynamic mapping))
+                {
+                    Console.WriteLine("Invalid or expired document key.");
+                    return;
+                }
+
+                int ownerId = mapping.ownerId ?? mapping.userId;
+                Console.WriteLine("owner id" + ownerId);
+                string filePath = mapping.filePath;
+
+                var owner = await _context.Users.Include(u => u.Company).FirstOrDefaultAsync(u => u.UserId == ownerId);
+                if (owner == null)
+                {
+                    Console.WriteLine("Owner not found.");
+                    return;
+                }
+
+                var ownerFolderPath = GetUserFolderPath(owner);
+                var fullPath = Path.Combine(ownerFolderPath, filePath);
+                var versionFolder = Path.Combine(ownerFolderPath, "versions", Path.GetFileNameWithoutExtension(filePath));
+
+                Directory.CreateDirectory(versionFolder);
+
+                int latestVersion = await _context.FileVersions
+                    .Where(v => v.FilePath == filePath && v.UserId == ownerId)
+                    .MaxAsync(v => (int?)v.Version) ?? 0;
+
+                int newVersionNumber = latestVersion + 1;
+                string versionedFilePath = Path.Combine(versionFolder, $"{newVersionNumber}.bak");
+
+                var fileContent = await FetchFileContentAsync(callbackData.Url);
+                await System.IO.File.WriteAllBytesAsync(versionedFilePath, fileContent);
+                await System.IO.File.WriteAllBytesAsync(fullPath, fileContent);
+
+                if (!string.IsNullOrEmpty(callbackData.ChangesUrl))
+                {
+                    string changesFilePath = Path.Combine(versionFolder, $"{newVersionNumber}-changes.zip");
+                    try
+                    {
+                        var changesContent = await FetchFileContentAsync(callbackData.ChangesUrl);
+                        await System.IO.File.WriteAllBytesAsync(changesFilePath, changesContent);
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.WriteLine($"Error downloading changes.zip: {ex.Message}");
+                    }
+                }
+
+                var newVersion = new Models.FileVersion
+                {
+                    FilePath = filePath,
+                    Version = newVersionNumber,
+                    Created = DateTime.UtcNow,
+                    Content = fileContent,
+                    UserId = owner.UserId
+                };
+
+                _context.FileVersions.Add(newVersion);
+                await _context.SaveChangesAsync();
+
+                var newDocumentKey = GenerateDocumentKey(fullPath, owner.UserId,newVersionNumber);
+                var keyFilePath = Path.Combine(versionFolder, $"{newVersionNumber}-key.txt");
+                System.IO.File.WriteAllText(keyFilePath, newDocumentKey);
+                var cacheEntryOptions = new MemoryCacheEntryOptions()
+          .SetAbsoluteExpiration(TimeSpan.FromMinutes(15));
+
+
+
+                _memoryCache.Set(newDocumentKey, new
+                {
+                    userId = mapping.userId,
+                    filePath = filePath,
+                    ownerId = ownerId,
+                    version = newVersionNumber
+                }, cacheEntryOptions);
+
+                _memoryCache.Remove(callbackData.Key);
             }
-
-            if (!_memoryCache.TryGetValue(documentKey, out dynamic mapping))
+            catch (Exception ex)
             {
-                throw new UnauthorizedAccessException("Invalid or expired key.");
+                Console.WriteLine($"Error in ProcessSaveCallback: {ex.Message}");
             }
-
-            string filePath = mapping.filePath;
-            int userId = mapping.userId;
-
-            var fileContent = await FetchFileContentAsync(callbackData.Url);
-            var user = await _context.Users.Include(u => u.Company).FirstOrDefaultAsync(u => u.UserId == userId);
-            if (user == null)
-            {
-                throw new UnauthorizedAccessException("User not found.");
-            }
-
-            var userFolderPath = GetUserFolderPath(user);
-            var fullPath = Path.Combine(userFolderPath, filePath);
-            string versionFolder = Path.Combine(userFolderPath, "versions", Path.GetFileNameWithoutExtension(filePath));
-            Directory.CreateDirectory(versionFolder);
-
-          
-            int latestVersion = await _context.FileVersions
-                .Where(v => v.FilePath == filePath)
-                .MaxAsync(v => (int?)v.Version) ?? 0;
-
-            int newVersionNumber = latestVersion + 1;
-
-            string versionedFilePath = Path.Combine(versionFolder, $"{newVersionNumber}.bak");
-
-            if (System.IO.File.Exists(fullPath))
-            {
-                System.IO.File.Copy(fullPath, versionedFilePath, true);
-                Console.WriteLine($"Old version saved: {versionedFilePath}");
-            }
-
-            await System.IO.File.WriteAllBytesAsync(fullPath, fileContent);
-            Console.WriteLine($"File saved successfully: {fullPath}");
-
-            // ✅ Store the changes data in a `.zip` file
-            if (!string.IsNullOrEmpty(callbackData.ChangesUrl))
-            {
-                var changesFilePath = Path.Combine(versionFolder, $"{newVersionNumber}-changes.zip");
-                var changesData = await FetchFileContentAsync(callbackData.ChangesUrl);
-                await System.IO.File.WriteAllBytesAsync(changesFilePath, changesData);
-                Console.WriteLine($"Changes data saved: {changesFilePath}");
-            }
-
-            // ✅ Save version details in database
-            var newVersion = new Models.FileVersion
-            {
-                FilePath = filePath,
-                Version = newVersionNumber,
-                Created = DateTime.UtcNow,
-                Content = fileContent,
-                UserId = user.UserId
-            };
-
-            _context.FileVersions.Add(newVersion);
-            await _context.SaveChangesAsync();
-            Console.WriteLine($"New version {newVersionNumber} saved in DB.");
-
-            _memoryCache.Remove(documentKey);
         }
+
+
+
 
 
 
@@ -1186,7 +1345,6 @@ namespace DocBox.Controllers
                 foreach (var file in files)
                 {
                     var relativePath = Path.GetFileName(file.FileName);
-
                     if (string.IsNullOrEmpty(relativePath))
                     {
                         return BadRequest("Invalid file path.");
@@ -1199,7 +1357,6 @@ namespace DocBox.Controllers
                     }
 
                     var fullPath = Path.Combine(userFolderPath, relativePath);
-
                     fullPath = Path.GetFullPath(fullPath);
                     if (!fullPath.StartsWith(userFolderPath, StringComparison.OrdinalIgnoreCase))
                     {
@@ -1216,8 +1373,41 @@ namespace DocBox.Controllers
                     {
                         await file.CopyToAsync(stream);
                     }
+
+                    // ✅ Create versions folder
+                    var versionFolder = Path.Combine(userFolderPath, "versions", Path.GetFileNameWithoutExtension(relativePath));
+                    Directory.CreateDirectory(versionFolder);
+
+                    // ✅ Save initial .bak backup (Version 1)
+                    var versionedFilePath = Path.Combine(versionFolder, "1.bak");
+                    System.IO.File.Copy(fullPath, versionedFilePath, true);
+
+                    // ✅ Create an empty changes.zip file
+                    var changesZipPath = Path.Combine(versionFolder, "1-changes.zip");
+                    using (var zip = ZipFile.Open(changesZipPath, ZipArchiveMode.Create)) { }
+
+                    Console.WriteLine($"Empty changes.zip created: {changesZipPath}");
+
+                    var documentKey = GenerateDocumentKey(fullPath,user.UserId,1);
+                    var keyFilePath = Path.Combine(versionFolder, "1-key.txt");
+                    System.IO.File.WriteAllText(keyFilePath, documentKey);
+                    Console.WriteLine($"Document key saved: {keyFilePath}");
+                    // ✅ Store in database
+                    var newVersion = new Models.FileVersion
+                    {
+                        FilePath = relativePath,
+                        Version = 1,
+                        Created = DateTime.UtcNow,
+                        Content = await System.IO.File.ReadAllBytesAsync(fullPath),
+                        UserId = user.UserId
+                    };
+
+                    _context.FileVersions.Add(newVersion);
                 }
 
+
+
+                await _context.SaveChangesAsync();
                 return Ok(new { Message = "Files uploaded successfully." });
             }
             catch (Exception ex)
@@ -1226,6 +1416,10 @@ namespace DocBox.Controllers
                 return StatusCode(500, "Internal server error during file upload.");
             }
         }
+
+
+
+
 
         #endregion
 

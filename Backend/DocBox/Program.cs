@@ -53,7 +53,8 @@ builder.Services.AddCors(options =>
     {
         builder.WithOrigins("http://127.0.0.1:5500", "http://localhost:80") // Frontend and Docker origins
                .AllowAnyHeader()
-               .AllowAnyMethod();
+               .AllowAnyMethod()
+               .AllowCredentials();
     });
 });
 
