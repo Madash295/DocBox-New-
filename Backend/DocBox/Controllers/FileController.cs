@@ -115,8 +115,8 @@ namespace DocBox.Controllers
 
         private string GenerateDocumentKey(string fullPath, int ownerId, int version)
         {
-            var keyString = $"{ownerId}_{fullPath}_{version}";
-            return Convert.ToBase64String(Encoding.UTF8.GetBytes(keyString));
+            var versionedPath = $"{fullPath}?version={version}";
+            return Convert.ToBase64String(Encoding.UTF8.GetBytes($"{ownerId}_{versionedPath}"));
         }
 
         private string? GetFileType(string extension)
@@ -1112,7 +1112,10 @@ namespace DocBox.Controllers
                     .Where(v => v.FilePath == filePath && v.UserId == ownerId)
                     .MaxAsync(v => (int?)v.Version) ?? 0;
 
+                Console.WriteLine("LatestVersion" + latestVersion);
+
                 int newVersionNumber = latestVersion + 1;
+                Console.WriteLine("newversionnumber" + newVersionNumber);
                 string versionedFilePath = Path.Combine(versionFolder, $"{newVersionNumber}.bak");
 
                 var fileContent = await FetchFileContentAsync(callbackData.Url);
@@ -1166,6 +1169,7 @@ namespace DocBox.Controllers
             catch (Exception ex)
             {
                 Console.WriteLine($"Error in ProcessSaveCallback: {ex.Message}");
+
             }
         }
 
