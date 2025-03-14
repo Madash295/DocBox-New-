@@ -71,7 +71,8 @@
  
   function onRequestHistoryData(event) {
     console.log("🔹 onRequestHistoryData triggered:", event.data);
-   return null;
+    return null;
+    
     fetch(`http://localhost:5235/api/File/history-data?filePath=${encodeURIComponent(relativeFilePath)}&version=${event.data}`, {
         method: "GET",
         headers: {

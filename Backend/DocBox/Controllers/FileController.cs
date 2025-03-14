@@ -17,14 +17,13 @@ using System.Text;
 using System.Text.RegularExpressions;
 using Tesseract;
 using DocumentFormat.OpenXml.Packaging;
-using DocumentFormat.OpenXml.Wordprocessing;
-using DocumentFormat.OpenXml.Presentation;
+
 using DocumentFormat.OpenXml.Spreadsheet;
-using System.Drawing;
-using System.Drawing.Imaging;
+
 using FileSharing = DocBox.Models.FileSharing;
 using System.Collections.Concurrent;
 using Microsoft.AspNetCore.Cors;
+using FuzzySharp;
 
 
 
@@ -1755,75 +1754,134 @@ namespace DocBox.Controllers
         #region Search Endpoint
 
         [HttpGet("search")]
-        public async Task<IActionResult> SearchFiles([FromQuery] string query, [FromQuery] bool searchWithinFiles = false, [FromQuery] bool includeImages = false)
-        {
+        public async Task<IActionResult> SearchFiles([FromQuery] string query, [FromQuery] bool fuzzySearch = false,  [FromQuery] bool searchWithinFiles = false, [FromQuery] bool includeImages = false)
+                {
             var user = await GetAuthenticatedUserAsync();
             var userFolderPath = GetUserFolderPath(user);
+            var results = new ConcurrentBag<SearchResult>();
 
-            Console.WriteLine($"Searching in folder: {userFolderPath} for query: {query}");
-
-            var files = Directory.GetFiles(userFolderPath, "*.*", SearchOption.AllDirectories);
-            var searchResults = new ConcurrentBag<string>();
-
-            Parallel.ForEach(files, file =>
-            {
-                var extension = Path.GetExtension(file).ToLower();
-                if (_allowedExtensions.Contains(extension))
+            // 1. First search filenames using regex (always)
+            var fileMatches = Directory.GetFiles(userFolderPath, "*.*", SearchOption.AllDirectories)
+                .Where(file => Regex.IsMatch(Path.GetFileName(file), query, RegexOptions.IgnoreCase))
+                .Select(file => new SearchResult
                 {
+                    FileName = Path.GetFileName(file),
+                    RelativePath = Path.GetRelativePath(userFolderPath, file),
+                    MatchLocations = new List<string> { "filename" }
+                });
 
-                    if (!searchWithinFiles && !includeImages)
+            foreach (var match in fileMatches)
+            {
+                results.Add(match);
+            }
+
+            // 2. Search content if requested
+            if (searchWithinFiles)
+            {
+                
+
+                var contentFiles = Directory.GetFiles(userFolderPath, "*.*", SearchOption.AllDirectories)
+                    .Where(file => _allowedExtensions.Contains(Path.GetExtension(file).ToLower()));
+
+                Parallel.ForEach(contentFiles, file =>
+                {
+                    try
                     {
-                        if (FuzzyMatch(Path.GetFileName(file), query))
+                        var extension = Path.GetExtension(file).ToLower();
+                        var content = GetFileContent(file, extension, includeImages);
+
+                        if (string.IsNullOrEmpty(content)) return;
+
+                        var contentResult = new SearchResult
                         {
-                            searchResults.Add(file);
+                            FileName = Path.GetFileName(file),
+                            RelativePath = Path.GetRelativePath(userFolderPath, file)
+                        };
+
+                        // Fuzzy content search
+                       
+                            if (fuzzySearch)
+                            {
+                            const int fuzzyThreshold = 65; 
+                            var queryLower = query.Trim().ToLower();
+
+                            // Improved word tokenization with special characters
+                            var words = Regex.Matches(content, @"\b[\w'-]+\b")
+                                            .Cast<Match>()
+                                            .Select(m => m.Value.ToLower())
+                                            .ToList();
+
+                            // Use partial ratio for better substring matching
+                            var matches = words
+                                .Select(word => new {
+                                    Word = word,
+                                    Score = Fuzz.PartialRatio(queryLower, word),
+                                    Exact = word.Contains(queryLower)
+                                })
+                                .Where(x => x.Score >= fuzzyThreshold || x.Exact)
+                                .ToList();
+
+                            if (matches.Any())
+                            {
+                                var bestMatch = matches.OrderByDescending(x => x.Exact)
+                                                      .ThenByDescending(x => x.Score)
+                                                      .First();
+
+                                contentResult.ContentScore = bestMatch.Exact ? 100 : bestMatch.Score;
+                                contentResult.ContentMatchCount = matches.Count;
+                                contentResult.ContentPreview = GetFuzzyPreview(content, bestMatch.Word);
+                                contentResult.MatchLocations.Add("content");
+                            }
+                        } 
+                        // Regex content search
+                        else
+                        {
+                            var matches = Regex.Matches(content, query, RegexOptions.IgnoreCase);
+                            if (matches.Count > 0)
+                            {
+                                contentResult.ContentMatchCount = matches.Count;
+                                contentResult.ContentPreview = GetRegexPreview(content, query);
+                                contentResult.MatchLocations.Add("content");
+                            }
                         }
-                        return;
+
+                        if (contentResult.MatchLocations.Any())
+                        {
+                            results.Add(contentResult);
+                        }
                     }
-
-
-                    Console.WriteLine($"Processing file: {file}");
-
-                    string content = null;
-                    if (searchWithinFiles)
+                    catch (Exception ex)
                     {
-                        if (IsTextFile(extension))
-                        {
-                            content = System.IO.File.ReadAllText(file);
-                        }
-                        else if (IsPdfFile(extension))
-                        {
-                            content = ExtractTextFromPdf(file, includeImages);
-                        }
-                        else if (IsDocxFile(extension))
-                        {
-                            content = ExtractTextFromDocx(file, includeImages);
-                        }
-                        else if (IsPptxFile(extension))
-                        {
-                            content = ExtractTextFromPptx(file, includeImages);
-                        }
-                        else if (IsXlsxFile(extension))
-                        {
-                            content = ExtractTextFromXlsx(file, includeImages);
-                        }
+                        Console.WriteLine($"Error processing {file}: {ex.Message}");
                     }
+                });
+            }
 
-                    if (includeImages && IsImageFile(extension))
-                    {
-                        content += ExtractTextFromImage(file);
-                    }
+            // Merge results for files that matched in both name and content
+            var finalResults = results
+             .GroupBy(r => r.RelativePath)
+             .Select(g => new SearchResult
+             {
+                 FileName = g.First().FileName,
+                 RelativePath = g.Key,
+                 MatchLocations = g.SelectMany(r => r.MatchLocations).Distinct().ToList(),
+                 ContentScore = g.Max(r => r.ContentScore),
+                 ContentMatchCount = g.Sum(r => r.ContentMatchCount),
+                 ContentPreview = g.FirstOrDefault(r => r.ContentPreview != null)?.ContentPreview 
+             })
+             .OrderByDescending(r => r.MatchLocations.Contains("filename") ? 1 : 0)
+             .ThenByDescending(r => r.ContentScore)
+             .ToList();
 
-                    if (content != null && FuzzyMatch(content, query))
-                    {
-                        searchResults.Add(file);
-                    }
-                }
+            return Ok(new
+            {
+                TotalFiles = finalResults.Count,
+                FileNameMatches = finalResults.Count(r => r.MatchLocations.Contains("filename")),
+                ContentMatches = finalResults.Count(r => r.MatchLocations.Contains("content")),
+                Results = finalResults
             });
-
-            Console.WriteLine($"Search results: {string.Join(", ", searchResults)}");
-
-            return Ok(searchResults);
         }
+
 
         private bool IsTextFile(string extension)
         {
@@ -1857,7 +1915,7 @@ namespace DocBox.Controllers
             return extension == ".xlsx";
         }
 
-        private bool FuzzyMatch(string content, string query)
+        private bool RelevantMatch(string content, string query)
         {
             var regex = new Regex(query, RegexOptions.IgnoreCase);
             return regex.IsMatch(content);
@@ -1989,7 +2047,81 @@ namespace DocBox.Controllers
             return text.ToString();
         }
         #endregion
+        #region Search Helper Methods
 
+        private string GetFileContent(string filePath, string extension, bool includeImages)
+        {
+            try
+            {
+                // Handle different file types more robustly
+                return extension.ToLower() switch
+                {
+                    ".txt" => System.IO.File.ReadAllText(filePath),
+                    ".pdf" => ExtractTextFromPdf(filePath, includeImages) ?? string.Empty,
+                    ".docx" => ExtractTextFromDocx(filePath, includeImages) ?? string.Empty,
+                    ".pptx" => ExtractTextFromPptx(filePath, includeImages) ?? string.Empty,
+                    ".xlsx" => ExtractTextFromXlsx(filePath, includeImages) ?? string.Empty,
+                    _ when includeImages && IsImageFile(extension) => ExtractTextFromImage(filePath),
+                    _ => string.Empty
+                };
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Error reading {filePath}: {ex.Message}");
+                return string.Empty;
+            }
+        }
+
+        private string GetRegexPreview(string content, string query, int previewLength = 100)
+        {
+            try
+            {
+                var match = Regex.Match(content, query, RegexOptions.IgnoreCase);
+                if (!match.Success) return TruncateContent(content, previewLength);
+
+                var start = Math.Max(0, match.Index - previewLength / 2);
+                var end = Math.Min(content.Length, match.Index + match.Length + previewLength / 2);
+                var snippet = content.Substring(start, end - start);
+
+                return $"...{snippet.Replace(match.Value, $"**{match.Value}**")}...";
+            }
+            catch
+            {
+                return TruncateContent(content, previewLength);
+            }
+        }
+
+        private string GetFuzzyPreview(string content, string matchedWord, int previewLength = 100)
+        {
+            try
+            {
+                
+                var match = Regex.Match(content, Regex.Escape(matchedWord), RegexOptions.IgnoreCase);
+                if (!match.Success) return TruncateContent(content, previewLength);
+
+                var start = Math.Max(0, match.Index - previewLength / 2);
+                var end = Math.Min(content.Length, match.Index + match.Length + previewLength / 2);
+                var snippet = content.Substring(start, end - start);
+
+                
+                var highlighted = snippet.Replace(match.Value, $"**{match.Value}**");
+                return $"...{highlighted}...";
+            }
+            catch
+            {
+                return TruncateContent(content, previewLength);
+            }
+        }
+
+
+        private string TruncateContent(string content, int maxLength)
+        {
+            return content.Length <= maxLength
+                ? content
+                : content[..maxLength] + "...";
+        }
+
+        #endregion
 
 
         #region docsummerize
