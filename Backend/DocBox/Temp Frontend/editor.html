@@ -128,48 +128,44 @@
 
   // on restore
 
+  
   function onRequestRestore(event) {
-    console.log("onRequestRestore triggered", event.data);
+  console.log("onRequestRestore triggered", event.data);
 
-    const version = event.data.version;
-    const filePath = documentData.document.url.split("?")[0]; 
-    const baseUrl = "http://localhost:5235"; 
-    const authToken = localStorage.getItem("authToken");
+  const version = event.data.version;
+  const filePath = documentData.document.filePath;
+  const baseUrl = "http://localhost:5235";
+  const authToken = localStorage.getItem("authToken");
 
-    fetch(`${baseUrl}/api/File/restore-version?filePath=${encodeURIComponent(filePath)}&version=${version}`, {
-        method: "POST",
-        headers: {
-            "Authorization": `Bearer ${authToken}`,
-            "Content-Type": "application/json",
-        },
+  fetch(`${baseUrl}/api/File/restore-version?filePath=${encodeURIComponent(filePath)}&version=${version}`, {
+    method: "POST",
+    headers: {
+      "Authorization": `Bearer ${authToken}`,
+      "Content-Type": "application/json",
+    },
+  })
+  .then(response => {
+    if (!response.ok) throw new Error(`Error restoring version: ${response.statusText}`);
+    return response.json();
+  })
+  .then(restoredData => {
+    console.log("Version restored:", restoredData);
+    
+    // Reopen document through OpenFile API
+    fetch(`${baseUrl}/api/File/open-file?path=${encodeURIComponent(filePath)}`, {
+      headers: { "Authorization": `Bearer ${authToken}` }
     })
-    .then(response => {
-        if (!response.ok) {
-            throw new Error(`Error restoring version: ${response.statusText}`);
-        }
-        return response.json();
-    })
-    .then(restoredData => {
-        console.log("Version restored:", restoredData);
-        
-        // ✅ Refresh OnlyOffice history
-        docEditor.refreshHistory({
-            currentVersion: restoredData.currentVersion,
-            history: restoredData.history,
-        });
-
-        // ✅ Reload the document in OnlyOffice
-        docEditor.refresh();
-        
-        alert("File version restored successfully!");
-    })
-    .catch(error => {
-        console.error("Error restoring version:", error);
-        alert("Failed to restore file version.");
+    .then(response => response.json())
+    .then(newDocData => {
+      // Close current editor and reload with new data
+      window.location.href = `editor.html?token=${encodeURIComponent(newDocData.token)}&documentData=${encodeURIComponent(JSON.stringify(newDocData.documentData))}`;
     });
+  })
+  .catch(error => {
+    console.error("Error restoring version:", error);
+    alert("Failed to restore file version.");
+  });
 }
-
-
 
 function onRequestHistoryClose() {
   document.location.reload()

@@ -948,7 +948,7 @@ namespace DocBox.Controllers
 
                 if (Directory.Exists(fullPath))
                 {
-                    var directories = Directory.GetDirectories(fullPath)
+                    var directories = Directory.GetDirectories(fullPath).Where(d=> !d.EndsWith("versions") && !d.EndsWith("trashed"))
                         .Select(d => new
                         {
                             Name = Path.GetFileName(d),
@@ -1574,47 +1574,114 @@ namespace DocBox.Controllers
         #endregion
 
         #region Delete File Endpoint
-
         [HttpPost("delete-file")]
+      
         public async Task<IActionResult> DeleteFile([FromBody] DeleteFileRequest request)
         {
-            if (request == null || string.IsNullOrWhiteSpace(request.Path))
-            {
-                return BadRequest("File path is required.");
-            }
-
             var user = await GetAuthenticatedUserAsync();
             if (user == null)
             {
-                return Unauthorized("User not found.");
+                return Unauthorized();
+            }
+
+            var filePath = request.Path;
+            var userFolderPath = GetUserFolderPath(user);
+            var fullFilePath = Path.Combine(userFolderPath, filePath);
+
+            if (!System.IO.File.Exists(fullFilePath))
+            {
+                return NotFound("File not found.");
+            }
+
+            // Revoke file sharing
+            var fileSharingEntries = _context.FileSharings.Where(fs => fs.FilePath == filePath).ToList();
+            foreach (var fileSharingEntry in fileSharingEntries)
+            {
+                var fileAccessControlEntries = _context.FileAccessControls.Where(fac => fac.FileSharingId == fileSharingEntry.FileSharingId).ToList();
+                _context.FileAccessControls.RemoveRange(fileAccessControlEntries);
+            }
+            _context.FileSharings.RemoveRange(fileSharingEntries);
+
+            // Remove from file version table
+            var fileVersions = _context.FileVersions.Where(fv => fv.FilePath == filePath).ToList();
+            _context.FileVersions.RemoveRange(fileVersions);
+
+            // Move file to trashed folder
+            var trashedFolderPath = Path.Combine(userFolderPath, "trashed");
+            if (!Directory.Exists(trashedFolderPath))
+            {
+                Directory.CreateDirectory(trashedFolderPath);
+            }
+
+            var trashedFilePath = Path.Combine(trashedFolderPath, Path.GetFileName(filePath));
+            System.IO.File.Move(fullFilePath, trashedFilePath);
+
+            // Save the file path to the TrashedFiles table
+            var trashedFile = new TrashedFile
+            {
+                FilePath = filePath,
+                DeletedAt = DateTime.UtcNow,
+                UserId = user.UserId.ToString()
+            };
+            _context.TrashedFiles.Add(trashedFile);
+
+            // Save changes to the database
+            await _context.SaveChangesAsync();
+
+            return Ok("File deleted and moved to trashed folder.");
+        }
+       
+
+
+
+        [HttpPost("restore-file")]
+        public async Task<IActionResult> RestoreFile([FromBody] TrashedFileRequest request)
+        {
+            var user = await GetAuthenticatedUserAsync();
+            if (user == null)
+            {
+                return Unauthorized();
+            }
+
+            var filePath = request.path;
+            var trashedFile = await _context.TrashedFiles
+                .FirstOrDefaultAsync(tf => tf.FilePath == filePath && tf.UserId == user.UserId.ToString());
+
+            if (trashedFile == null)
+            {
+                return NotFound("File not found in trashed files.");
             }
 
             var userFolderPath = GetUserFolderPath(user);
-            var filePath = Path.Combine(userFolderPath, request.Path);
+            var trashedFolderPath = Path.Combine(userFolderPath, "trashed");
+            var trashedFilePath = Path.Combine(trashedFolderPath, Path.GetFileName(filePath));
+            var originalFilePath = Path.Combine(userFolderPath, filePath);
 
-            filePath = Path.GetFullPath(filePath);
-
-            if (!filePath.StartsWith(userFolderPath, StringComparison.OrdinalIgnoreCase))
+            if (!System.IO.File.Exists(trashedFilePath))
             {
-                return BadRequest("Invalid file path.");
+                return NotFound("File not found in trashed folder.");
             }
 
-            if (!System.IO.File.Exists(filePath))
+            // Ensure the original directory exists
+            var originalDirectory = Path.GetDirectoryName(originalFilePath);
+            if (!Directory.Exists(originalDirectory))
             {
-                return NotFound("File does not exist.");
+                Directory.CreateDirectory(originalDirectory);
             }
 
-            try
-            {
-                System.IO.File.Delete(filePath);
-                return Ok(new { Message = "File deleted successfully.", Path = Path.GetRelativePath(userFolderPath, filePath) });
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"Error deleting file: {ex.Message}");
-                return StatusCode(500, "Internal server error during file deletion.");
-            }
+            // Move file back to its original location
+            System.IO.File.Move(trashedFilePath, originalFilePath);
+
+            // Remove the entry from the TrashedFiles table
+            _context.TrashedFiles.Remove(trashedFile);
+
+            // Save changes to the database
+            await _context.SaveChangesAsync();
+
+            return Ok("File restored to its original location.");
         }
+
+
 
         #endregion
 

@@ -27,9 +27,12 @@ public partial class DocboxContext : DbContext
 
     public virtual DbSet<OtpRecord> OtpRecords { get; set; }
 
+    public virtual DbSet<TrashedFile> TrashedFiles { get; set; }
+
     public virtual DbSet<User> Users { get; set; }
 
-  
+   
+
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         modelBuilder.Entity<AccessType>(entity =>
@@ -129,6 +132,14 @@ public partial class DocboxContext : DbContext
             entity.Property(e => e.Email).HasMaxLength(255);
             entity.Property(e => e.ExpiryTime).HasColumnType("datetime");
             entity.Property(e => e.Otp).HasMaxLength(6);
+        });
+
+        modelBuilder.Entity<TrashedFile>(entity =>
+        {
+            entity.HasKey(e => e.Id).HasName("PK__TrashedF__3214EC0755DC37ED");
+
+            entity.Property(e => e.DeletedAt).HasColumnType("datetime");
+            entity.Property(e => e.UserId).HasMaxLength(450);
         });
 
         modelBuilder.Entity<User>(entity =>
