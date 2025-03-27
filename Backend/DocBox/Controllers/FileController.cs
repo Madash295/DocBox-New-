@@ -235,7 +235,8 @@ namespace DocBox.Controllers
                 using (var stream = new FileStream(fullPath, FileMode.CreateNew)) { }
 
                 // ✅ Create versions folder
-                var versionFolder = Path.Combine(userFolderPath, "versions", Path.GetFileNameWithoutExtension(sanitizedFileName));
+                var safeFolderName = SanitizeForFolderName(sanitizedFileName);
+                var versionFolder = Path.Combine(userFolderPath, "versions", safeFolderName);
                 Directory.CreateDirectory(versionFolder);
 
                 // ✅ Save initial .bak backup (Version 1)
@@ -347,6 +348,7 @@ namespace DocBox.Controllers
                     ["permissions"] = new Dictionary<string, object>
                     {
                         ["edit"] = true,
+                      
 
 
                     }
@@ -362,8 +364,8 @@ namespace DocBox.Controllers
                     },
                     ["customization"] = new Dictionary<string, object>
                     {
-                        ["chat"] = false,
-                        ["comments"] = false,
+                        ["chat"] = true,
+                        ["comments"] = true,
                         ["zoom"] = 100
                     }
                 };
@@ -598,7 +600,8 @@ namespace DocBox.Controllers
             if (user == null) return Unauthorized("User not found.");
 
             var userFolderPath = GetUserFolderPath(user);
-            var versionFolder = Path.Combine(userFolderPath, "versions", Path.GetFileNameWithoutExtension(filePath));
+            var safeFolderName = SanitizeForFolderName(filePath);
+            var versionFolder = Path.Combine(userFolderPath, "versions", safeFolderName);
 
             if (!Directory.Exists(versionFolder))
             {
@@ -780,7 +783,8 @@ namespace DocBox.Controllers
             }
 
             var userFolderPath = GetUserFolderPath(user);
-            var versionFolder = Path.Combine(userFolderPath, "versions", Path.GetFileNameWithoutExtension(fileName));
+            var safeFolderName = SanitizeForFolderName(fileName);
+            var versionFolder = Path.Combine(userFolderPath, "versions", safeFolderName);
             var fullFilePath = Path.Combine(userFolderPath, fileName);
 
             if (!Directory.Exists(versionFolder))
@@ -1103,7 +1107,8 @@ namespace DocBox.Controllers
 
                 var ownerFolderPath = GetUserFolderPath(owner);
                 var fullPath = Path.Combine(ownerFolderPath, filePath);
-                var versionFolder = Path.Combine(ownerFolderPath, "versions", Path.GetFileNameWithoutExtension(filePath));
+                var safeFolderName = SanitizeForFolderName(filePath);
+                var versionFolder = Path.Combine(ownerFolderPath, "versions", safeFolderName);
 
                 Directory.CreateDirectory(versionFolder);
 
@@ -1378,7 +1383,8 @@ namespace DocBox.Controllers
                     }
 
                     // ✅ Create versions folder
-                    var versionFolder = Path.Combine(userFolderPath, "versions", Path.GetFileNameWithoutExtension(relativePath));
+                    var safeFolderName = SanitizeForFolderName(relativePath);
+                    var versionFolder = Path.Combine(userFolderPath, "versions", safeFolderName);
                     Directory.CreateDirectory(versionFolder);
 
                     // ✅ Save initial .bak backup (Version 1)
@@ -1659,7 +1665,9 @@ namespace DocBox.Controllers
 
             if (!System.IO.File.Exists(trashedFilePath))
             {
-                return NotFound("File not found in trashed folder.");
+                return NotFound(
+                    
+                    "File not found in trashed folder.");
             }
 
             // Ensure the original directory exists
@@ -2577,6 +2585,15 @@ namespace DocBox.Controllers
                 },
                 _ => new Dictionary<string, bool>()
             };
+        }
+
+        private string SanitizeForFolderName(string fileName)
+        {
+           
+            var lastDotIndex = fileName.LastIndexOf('.');
+            return lastDotIndex > 0
+                ? $"{fileName[..lastDotIndex]}_{fileName[(lastDotIndex + 1)..]}"
+                : fileName;
         }
 
         // Request models
