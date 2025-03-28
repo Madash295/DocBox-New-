@@ -326,7 +326,8 @@ namespace DocBox.Controllers
                 var latestVersion = await _context.FileVersions
             .Where(v => v.FilePath == fileInfo.Name)
             .MaxAsync(v => (int?)v.Version) ?? 1;
-                var documentKey = GenerateDocumentKey(fullPath, user.UserId, latestVersion);
+                var relativePath = Path.GetRelativePath(userFolderPath, fullPath);
+                var documentKey = GenerateDocumentKey(relativePath, user.UserId, latestVersion);
 
 
 
@@ -502,7 +503,7 @@ namespace DocBox.Controllers
                 var latestVersion = await _context.FileVersions
            .Where(v => v.FilePath == fileAccess.FilePath && v.UserId == fileAccess.OwnerUserId)
            .MaxAsync(v => (int?)v.Version) ?? 1;
-
+                var relativePath = Path.GetRelativePath(ownerFolderPath, fullPath);
                 // Generate version-specific key
                 var documentKey = GenerateDocumentKey(fullPath, fileAccess.OwnerUserId, latestVersion);
 
