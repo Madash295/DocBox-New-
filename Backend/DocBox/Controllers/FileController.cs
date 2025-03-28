@@ -2252,7 +2252,8 @@ namespace DocBox.Controllers
         private async Task<string> GetGeminiSummary(string text)
         {
             var apiKey = _configuration["GeminiApi:Key"];
-            var url = $"https://generativelanguage.googleapis.com/v1/models/gemini-pro:generateContent?key={apiKey}";
+            var url = $"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={apiKey}";
+
 
             using (var httpClient = new HttpClient())
             {
