@@ -1526,59 +1526,7 @@ namespace DocBox.Controllers
 
         #endregion
 
-        #region Copy File Endpoint
-
-        [HttpPost("copy-file")]
-        public async Task<IActionResult> CopyFile([FromBody] FileOperationRequest request)
-        {
-            if (request == null || string.IsNullOrWhiteSpace(request.SourcePath) || string.IsNullOrWhiteSpace(request.DestinationPath))
-            {
-                return BadRequest("Source and destination paths are required.");
-            }
-
-            var user = await GetAuthenticatedUserAsync();
-            if (user == null)
-            {
-                return Unauthorized("User not found.");
-            }
-
-            var userFolderPath = GetUserFolderPath(user);
-
-            var sourceFilePath = Path.Combine(userFolderPath, request.SourcePath);
-            var destinationFilePath = Path.Combine(userFolderPath, request.DestinationPath);
-
-            sourceFilePath = Path.GetFullPath(sourceFilePath);
-            destinationFilePath = Path.GetFullPath(destinationFilePath);
-
-            if (!sourceFilePath.StartsWith(userFolderPath, StringComparison.OrdinalIgnoreCase) ||
-                !destinationFilePath.StartsWith(userFolderPath, StringComparison.OrdinalIgnoreCase))
-            {
-                return BadRequest("Invalid file path.");
-            }
-
-            if (!System.IO.File.Exists(sourceFilePath))
-            {
-                return NotFound("Source file does not exist.");
-            }
-
-            if (System.IO.File.Exists(destinationFilePath))
-            {
-                return BadRequest("Destination file already exists.");
-            }
-
-            try
-            {
-                System.IO.File.Copy(sourceFilePath, destinationFilePath);
-                return Ok(new { Message = "File copied successfully.", Path = Path.GetRelativePath(userFolderPath, destinationFilePath) });
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"Error copying file: {ex.Message}");
-                return StatusCode(500, "Internal server error during file copy.");
-            }
-        }
-
-        #endregion
+     
 
         #region Delete File Endpoint
         [HttpPost("delete-file")]
@@ -1694,58 +1642,154 @@ namespace DocBox.Controllers
 
         #endregion
 
-        #region Move File Endpoint
+        #region Enhanced Copy/Move Endpoints
 
-        [HttpPost("move-file")]
-        public async Task<IActionResult> MoveFile([FromBody] FileOperationRequest request)
+        [HttpPost("copy-files")]
+        public async Task<IActionResult> CopyFiles([FromBody] FileBatchOperationRequest request)
         {
-            if (request == null || string.IsNullOrWhiteSpace(request.SourcePath) || string.IsNullOrWhiteSpace(request.DestinationPath))
+            return await HandleFileOperation(request, FileOperation.Copy);
+        }
+
+        [HttpPost("move-files")]
+        public async Task<IActionResult> MoveFiles([FromBody] FileBatchOperationRequest request)
+        {
+            return await HandleFileOperation(request, FileOperation.Move);
+        }
+
+        private async Task<IActionResult> HandleFileOperation(FileBatchOperationRequest request, FileOperation operation)
+        {
+            if (request?.SourcePaths == null || !request.SourcePaths.Any())
             {
-                return BadRequest("Source and destination paths are required.");
+                return BadRequest("At least one source path is required.");
             }
 
             var user = await GetAuthenticatedUserAsync();
-            if (user == null)
-            {
-                return Unauthorized("User not found.");
-            }
+            if (user == null) return Unauthorized("User not found.");
 
             var userFolderPath = GetUserFolderPath(user);
-
-            var sourceFilePath = Path.Combine(userFolderPath, request.SourcePath);
-            var destinationFilePath = Path.Combine(userFolderPath, request.DestinationPath);
-
-            sourceFilePath = Path.GetFullPath(sourceFilePath);
-            destinationFilePath = Path.GetFullPath(destinationFilePath);
-
-            if (!sourceFilePath.StartsWith(userFolderPath, StringComparison.OrdinalIgnoreCase) ||
-                !destinationFilePath.StartsWith(userFolderPath, StringComparison.OrdinalIgnoreCase))
-            {
-                return BadRequest("Invalid file path.");
-            }
-
-            if (!System.IO.File.Exists(sourceFilePath))
-            {
-                return NotFound("Source file does not exist.");
-            }
-
-            if (System.IO.File.Exists(destinationFilePath))
-            {
-                return BadRequest("Destination file already exists.");
-            }
+            var results = new List<FileOperationResult>();
+            var createdDirectories = new HashSet<string>();
 
             try
             {
-                System.IO.File.Move(sourceFilePath, destinationFilePath);
-                return Ok(new { Message = "File moved successfully.", Path = Path.GetRelativePath(userFolderPath, destinationFilePath) });
+                // Resolve destination directory
+                var destDirectory = string.IsNullOrEmpty(request.DestinationPath)
+                    ? userFolderPath
+                    : Path.Combine(userFolderPath, request.DestinationPath);
+
+                destDirectory = Path.GetFullPath(destDirectory);
+
+                // Validate destination is within user's directory
+                if (!destDirectory.StartsWith(userFolderPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    return BadRequest("Invalid destination path.");
+                }
+
+                // Create destination directory if needed
+                if (!Directory.Exists(destDirectory))
+                {
+                    Directory.CreateDirectory(destDirectory);
+                    createdDirectories.Add(destDirectory);
+                }
+
+                foreach (var sourcePath in request.SourcePaths)
+                {
+                    var result = new FileOperationResult { SourcePath = sourcePath };
+
+                    try
+                    {
+                        // Resolve full source path
+                        var fullSourcePath = Path.Combine(userFolderPath, sourcePath);
+                        fullSourcePath = Path.GetFullPath(fullSourcePath);
+
+                        // Validate source path security
+                        if (!fullSourcePath.StartsWith(userFolderPath, StringComparison.OrdinalIgnoreCase))
+                        {
+                            result.Error = "Invalid source path";
+                            results.Add(result);
+                            continue;
+                        }
+
+                        if (!System.IO.File.Exists(fullSourcePath))
+                        {
+                            result.Error = "File not found";
+                            results.Add(result);
+                            continue;
+                        }
+
+                        // Build destination path
+                        var fileName = Path.GetFileName(fullSourcePath);
+                        var destFilePath = Path.Combine(destDirectory, fileName);
+                        destFilePath = Path.GetFullPath(destFilePath);
+
+                        // Validate destination file path security
+                        if (!destFilePath.StartsWith(userFolderPath, StringComparison.OrdinalIgnoreCase))
+                        {
+                            result.Error = "Invalid destination path";
+                            results.Add(result);
+                            continue;
+                        }
+
+                        // Handle existing files
+                        if (System.IO.File.Exists(destFilePath))
+                        {
+                            if (request.OverwriteExisting)
+                            {
+                                System.IO.File.Delete(destFilePath);
+                            }
+                            else
+                            {
+                                result.Error = "File already exists";
+                                results.Add(result);
+                                continue;
+                            }
+                        }
+
+                        // Perform operation
+                        if (operation == FileOperation.Copy)
+                        {
+                            System.IO.File.Copy(fullSourcePath, destFilePath);
+                            result.Message = "Copied successfully";
+                        }
+                        else
+                        {
+                            System.IO.File.Move(fullSourcePath, destFilePath);
+                            result.Message = "Moved successfully";
+                        }
+
+                        result.Success = true;
+                        result.NewPath = Path.GetRelativePath(userFolderPath, destFilePath);
+                    }
+                    catch (Exception ex)
+                    {
+                        result.Error = ex.Message;
+                    }
+
+                    results.Add(result);
+                }
+
+                return Ok(new
+                {
+                    Results = results,
+                    CreatedDirectories = createdDirectories
+                        .Select(d => Path.GetRelativePath(userFolderPath, d))
+                });
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"Error moving file: {ex.Message}");
-                return StatusCode(500, "Internal server error during file move.");
+                // Cleanup created directories if operation failed
+                foreach (var dir in createdDirectories)
+                {
+                    try { Directory.Delete(dir, true); } catch { }
+                }
+
+                return StatusCode(500, new
+                {
+                    Error = "Operation failed",
+                    Details = ex.Message
+                });
             }
         }
-
         #endregion
 
         #region Utility Methods
