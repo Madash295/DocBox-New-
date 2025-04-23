@@ -2,6 +2,6 @@
 {
     public class DeleteFolderRequest
     {
-        public string Path { get; set; }
+        public List <string> Path { get; set; }
     }
 }

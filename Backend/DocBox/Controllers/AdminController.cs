@@ -75,6 +75,91 @@ public class AdminController : ControllerBase
         return Ok(new { Message = "User added successfully. Credentials have been sent to their email." });
     }
 
+    [HttpDelete("remove-user")]
+    public async Task<IActionResult> RemoveUser([FromQuery] int userId)
+    {
+        try
+        {
+            // Get the admin user making the request
+            var adminUser = await _context.Users
+                .Include(u => u.Company)
+                .FirstOrDefaultAsync(u => u.UserId == int.Parse(User.FindFirstValue(ClaimTypes.NameIdentifier) ?? "0"));
+
+            if (adminUser == null || adminUser.Role != "Admin")
+            {
+                return Unauthorized("You are not authorized to remove users.");
+            }
+
+            // Ensure the admin is not trying to remove themselves
+            if (adminUser.UserId == userId)
+            {
+                return BadRequest("You cannot remove yourself.");
+            }
+
+            // Fetch the user to be removed
+            var userToRemove = await _context.Users
+                .Include(u => u.Company)
+                .FirstOrDefaultAsync(u => u.UserId == userId);
+
+            if (userToRemove == null)
+            {
+                return NotFound("User not found.");
+            }
+
+            // Ensure the user to be removed is not an admin
+            if (userToRemove.Role == "Admin")
+            {
+                return BadRequest("You cannot remove a user with the Admin role.");
+            }
+
+            // Delete the user's folder
+            var userFolderPath = GetUserFolderPath(userToRemove);
+            if (Directory.Exists(userFolderPath))
+            {
+                Directory.Delete(userFolderPath, true);
+            }
+
+            // Remove related data from FileVersions
+            var fileVersions = _context.FileVersions.Where(fv => fv.UserId == userId);
+            _context.FileVersions.RemoveRange(fileVersions);
+
+            // Remove related data from FileSharings
+            var fileSharingsOwned = _context.FileSharings.Where(fs => fs.OwnerUserId == userId);
+            var fileSharingsReceived = _context.FileSharings.Where(fs => fs.SharedWithUserId == userId);
+            _context.FileSharings.RemoveRange(fileSharingsOwned);
+            _context.FileSharings.RemoveRange(fileSharingsReceived);
+
+            // Remove related data from FileAccessControls
+            var fileAccessControls = _context.FileAccessControls
+                .Where(fac => fileSharingsOwned.Select(fs => fs.FileSharingId).Contains(fac.FileSharingId));
+            _context.FileAccessControls.RemoveRange(fileAccessControls);
+
+            // Remove the user from the database
+            _context.Users.Remove(userToRemove);
+
+            // Save changes to the database
+            await _context.SaveChangesAsync();
+
+            return Ok(new { Message = "User and associated data removed successfully." });
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Error removing user: {ex.Message}");
+            return StatusCode(500, "An error occurred while removing the user.");
+        }
+    }
+
+
+
+
+
+
+
+
+
+
+
+
     private void CreateUserFolder(string companyName, string email)
     {
        
@@ -109,6 +194,24 @@ public class AdminController : ControllerBase
         var bytes = sha256.ComputeHash(Encoding.UTF8.GetBytes(password));
         return BitConverter.ToString(bytes).Replace("-", "").ToLower();
     }
+
+
+
+
+
+    private string GetUserFolderPath(User user)
+    {
+        if (user.Company == null || string.IsNullOrEmpty(user.Email))
+        {
+            throw new ArgumentException("User's company or email is missing.");
+        }
+
+        return Path.Combine(Directory.GetCurrentDirectory(), "wwwroot", user.Company.CompanyName, user.Email);
+    }
+
+
+
+
 
     private async Task SendUserCredentialsEmail(string email, string username, string password)
     {

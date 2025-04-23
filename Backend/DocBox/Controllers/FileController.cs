@@ -54,7 +54,51 @@ namespace DocBox.Controllers
 
 
         #region Helper Methods
+        private string GetHumanReadableFileSize(long sizeInBytes)
+        {
+            string[] sizeUnits = { "B", "KB", "MB", "GB", "TB" };
+            double size = sizeInBytes;
+            int unitIndex = 0;
 
+            while (size >= 1024 && unitIndex < sizeUnits.Length - 1)
+            {
+                size /= 1024;
+                unitIndex++;
+            }
+
+            return $"{size:0.##} {sizeUnits[unitIndex]}";
+        }
+        private string GetFormattedLastModified(DateTime lastModified)
+        {
+            var now = DateTime.Now;
+            var timeSince = now - lastModified;
+
+            if (timeSince.TotalMinutes < 1)
+            {
+                return "Just now";
+            }
+            if (timeSince.TotalHours < 1)
+            {
+                var minutes = (int)timeSince.TotalMinutes;
+                return $"{minutes} minute{(minutes > 1 ? "s" : "")} ago";
+            }
+            if (timeSince.TotalHours < 24)
+            {
+                var hours = (int)timeSince.TotalHours;
+                return $"{hours} hour{(hours > 1 ? "s" : "")} ago";
+            }
+            if (timeSince.TotalDays < 2)
+            {
+                return "Yesterday";
+            }
+            if (timeSince.TotalDays < 7)
+            {
+                var days = (int)timeSince.TotalDays;
+                return $"{days} day{(days > 1 ? "s" : "")} ago";
+            }
+
+            return lastModified.ToString("dd-MM-yyyy HH:mm");
+        }
         private async Task<User> GetAuthenticatedUserAsync()
         {
             var userIdClaim = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
@@ -125,6 +169,9 @@ namespace DocBox.Controllers
                 ".docx" => "docx",
                 ".xlsx" => "xlsx",
                 ".pptx" => "pptx",
+                ".pdf" => "pdf",
+                ".txt" => "txt",
+                ".csv" => "csv",
                 _ => null
             };
         }
@@ -153,16 +200,30 @@ namespace DocBox.Controllers
         [HttpGet("list-users")]
         public async Task<IActionResult> ListUsers()
         {
-            var users = await _context.Users
-                .Select(u => new
-                {
-                    u.UserId,
-                    u.Username,
-                    u.Email
-                })
-                .ToListAsync();
+            try
+            {
+                // Fetch all users with their associated company
+                var users = await _context.Users
+                    .Include(u => u.Company) // Include the related Company data
+                    .Select(u => new
+                    {
+                        UserId = u.UserId,
+                        Username = u.Username,
+                        Email = u.Email,
+                        Role = u.Role,
+                        CompanyName = u.Company != null ? u.Company.CompanyName : "No Company", // Handle null company
+                        CreatedAt = u.CreatedAt.HasValue ? u.CreatedAt.Value.ToString("dd-MM-yy") : "N/A" // Format CreatedAt
+                    })
+                    .ToListAsync();
 
-            return Ok(users);
+                return Ok(users);
+            }
+            catch (Exception ex)
+            {
+                return StatusCode(StatusCodes.Status500InternalServerError, $"An error occurred: {ex.Message}");
+            }
+
+         
         }
         #endregion
 
@@ -916,6 +977,7 @@ namespace DocBox.Controllers
 
         #region List Files Endpoint
 
+        
         [HttpGet("list-files")]
         public async Task<IActionResult> ListFiles([FromQuery] string path)
         {
@@ -930,9 +992,6 @@ namespace DocBox.Controllers
                 var userFolderPath = GetUserFolderPath(user);
                 var fullPath = Path.GetFullPath(Path.Combine(userFolderPath, path ?? string.Empty));
 
-                Console.WriteLine($"User Folder Path: {userFolderPath}");
-                Console.WriteLine($"Constructed Full Path: {fullPath}");
-
                 if (!fullPath.StartsWith(userFolderPath, StringComparison.OrdinalIgnoreCase))
                 {
                     return BadRequest("Access to the specified directory is not allowed.");
@@ -946,21 +1005,22 @@ namespace DocBox.Controllers
                         Type = "File",
                         Name = fileInfo.Name,
                         Path = Path.GetRelativePath(userFolderPath, fullPath),
-                        Size = fileInfo.Length,
-                        LastModified = fileInfo.LastWriteTime
+                        Size = GetHumanReadableFileSize(fileInfo.Length),
+                        LastModified = GetFormattedLastModified(fileInfo.LastWriteTime)
                     });
                 }
 
                 if (Directory.Exists(fullPath))
                 {
-                    var directories = Directory.GetDirectories(fullPath).Where(d=> !d.EndsWith("versions") && !d.EndsWith("trashed"))
+                    var directories = Directory.GetDirectories(fullPath)
+                        .Where(d => !d.EndsWith("versions") && !d.EndsWith("trashed"))
                         .Select(d => new
                         {
                             Name = Path.GetFileName(d),
                             Path = Path.GetRelativePath(userFolderPath, d),
                             Type = "Folder",
-                            Size = 0L, // Folders don't have a size
-                            LastModified = Directory.GetLastWriteTime(d)
+                            Size = "—", // Folders don't have size
+                            LastModified = GetFormattedLastModified(Directory.GetLastWriteTime(d))
                         });
 
                     var files = Directory.GetFiles(fullPath)
@@ -969,8 +1029,8 @@ namespace DocBox.Controllers
                             Name = Path.GetFileName(f),
                             Path = Path.GetRelativePath(userFolderPath, f),
                             Type = "File",
-                            Size = new FileInfo(f).Length,
-                            LastModified = System.IO.File.GetLastWriteTime(f)
+                            Size = GetHumanReadableFileSize(new FileInfo(f).Length),
+                            LastModified = GetFormattedLastModified(System.IO.File.GetLastWriteTime(f))
                         });
 
                     var items = directories.Concat(files);
@@ -990,6 +1050,7 @@ namespace DocBox.Controllers
                 return StatusCode(500, "An error occurred while retrieving the directory contents.");
             }
         }
+
 
         #endregion
 
@@ -1334,7 +1395,7 @@ namespace DocBox.Controllers
         #region Upload Files Endpoint
 
         [HttpPost("upload")]
-        public async Task<IActionResult> UploadFiles(List<IFormFile> files)
+        public async Task<IActionResult> UploadFiles(List<IFormFile> files, [FromQuery] string path)
         {
             if (files == null || files.Count == 0)
             {
@@ -1353,29 +1414,39 @@ namespace DocBox.Controllers
             {
                 foreach (var file in files)
                 {
-                    var relativePath = Path.GetFileName(file.FileName);
-                    if (string.IsNullOrEmpty(relativePath))
+                    var fileName = Path.GetFileName(file.FileName);
+                    if (string.IsNullOrEmpty(fileName))
                     {
-                        return BadRequest("Invalid file path.");
+                        return BadRequest("Invalid file name.");
                     }
 
-                    var extension = Path.GetExtension(relativePath).ToLowerInvariant();
+                    var extension = Path.GetExtension(fileName).ToLowerInvariant();
                     if (!_allowedExtensions.Contains(extension))
                     {
                         return BadRequest($"File type '{extension}' is not allowed.");
                     }
 
-                    var fullPath = Path.Combine(userFolderPath, relativePath);
-                    fullPath = Path.GetFullPath(fullPath);
-                    if (!fullPath.StartsWith(userFolderPath, StringComparison.OrdinalIgnoreCase))
+                    // Construct target directory
+                    var targetDirectory = string.IsNullOrEmpty(path)
+                        ? userFolderPath
+                        : Path.Combine(userFolderPath, path);
+
+                    targetDirectory = Path.GetFullPath(targetDirectory);
+                    if (!targetDirectory.StartsWith(userFolderPath, StringComparison.OrdinalIgnoreCase))
                     {
-                        return BadRequest("Invalid file path.");
+                        return BadRequest("Invalid path specified.");
                     }
 
-                    var directory = Path.GetDirectoryName(fullPath);
-                    if (!Directory.Exists(directory))
+                    // Ensure target directory exists
+                    Directory.CreateDirectory(targetDirectory);
+
+                    var fullPath = Path.Combine(targetDirectory, fileName);
+
+                    // Handle existing files (optional: add overwrite parameter)
+                    if (System.IO.File.Exists(fullPath))
                     {
-                        Directory.CreateDirectory(directory);
+                        // For this example, we'll skip existing files; adjust as needed
+                        continue;
                     }
 
                     using (var stream = new FileStream(fullPath, FileMode.Create))
@@ -1383,29 +1454,24 @@ namespace DocBox.Controllers
                         await file.CopyToAsync(stream);
                     }
 
-                    // ✅ Create versions folder
-                    var safeFolderName = SanitizeForFolderName(relativePath);
+                    // Versioning code (remains unchanged)
+                    var safeFolderName = SanitizeForFolderName(fileName);
                     var versionFolder = Path.Combine(userFolderPath, "versions", safeFolderName);
                     Directory.CreateDirectory(versionFolder);
 
-                    // ✅ Save initial .bak backup (Version 1)
                     var versionedFilePath = Path.Combine(versionFolder, "1.bak");
                     System.IO.File.Copy(fullPath, versionedFilePath, true);
 
-                    // ✅ Create an empty changes.zip file
                     var changesZipPath = Path.Combine(versionFolder, "1-changes.zip");
                     using (var zip = ZipFile.Open(changesZipPath, ZipArchiveMode.Create)) { }
 
-                    Console.WriteLine($"Empty changes.zip created: {changesZipPath}");
-
-                    var documentKey = GenerateDocumentKey(fullPath,user.UserId,1);
+                    var documentKey = GenerateDocumentKey(fullPath, user.UserId, 1);
                     var keyFilePath = Path.Combine(versionFolder, "1-key.txt");
                     System.IO.File.WriteAllText(keyFilePath, documentKey);
-                    Console.WriteLine($"Document key saved: {keyFilePath}");
-                    // ✅ Store in database
+
                     var newVersion = new Models.FileVersion
                     {
-                        FilePath = relativePath,
+                        FilePath = fileName,
                         Version = 1,
                         Created = DateTime.UtcNow,
                         Content = await System.IO.File.ReadAllBytesAsync(fullPath),
@@ -1414,8 +1480,6 @@ namespace DocBox.Controllers
 
                     _context.FileVersions.Add(newVersion);
                 }
-
-
 
                 await _context.SaveChangesAsync();
                 return Ok(new { Message = "Files uploaded successfully." });
@@ -1426,10 +1490,6 @@ namespace DocBox.Controllers
                 return StatusCode(500, "Internal server error during file upload.");
             }
         }
-
-
-
-
 
         #endregion
 
@@ -1484,49 +1544,63 @@ namespace DocBox.Controllers
         #region Delete Folder Endpoint
 
         [HttpPost("delete-folder")]
-        public async Task<IActionResult> DeleteFolder([FromBody] DeleteFolderRequest request)
+        [HttpPost("delete-folders")]
+        public async Task<IActionResult> DeleteFolders([FromBody] DeleteFolderRequest request)
         {
-            if (request == null || string.IsNullOrWhiteSpace(request.Path))
+            if (request?.Path == null || !request.Path.Any())
             {
-                return BadRequest("Folder path is required.");
+                return BadRequest("At least one folder path is required.");
             }
 
             var user = await GetAuthenticatedUserAsync();
-            if (user == null)
-            {
-                return Unauthorized("User not found.");
-            }
+            if (user == null) return Unauthorized("User not found.");
 
             var userFolderPath = GetUserFolderPath(user);
-            var folderPath = Path.Combine(userFolderPath, request.Path);
+            var results = new List<FileOperationResult>();
 
-            folderPath = Path.GetFullPath(folderPath);
-
-            if (!folderPath.StartsWith(userFolderPath, StringComparison.OrdinalIgnoreCase))
+            foreach (var path in request.Path)
             {
-                return BadRequest("Invalid folder path.");
+                var result = new FileOperationResult { SourcePath = path };
+
+                try
+                {
+                    var fullPath = Path.Combine(userFolderPath, path);
+                    fullPath = Path.GetFullPath(fullPath);
+
+                    if (!fullPath.StartsWith(userFolderPath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        result.Error = "Invalid folder path";
+                        results.Add(result);
+                        continue;
+                    }
+
+                    if (!Directory.Exists(fullPath))
+                    {
+                        result.Error = "Folder not found";
+                        results.Add(result);
+                        continue;
+                    }
+
+                    Directory.Delete(fullPath, recursive: true);
+                    result.Success = true;
+                    result.Message = "Folder deleted successfully";
+                }
+                catch (Exception ex)
+                {
+                    result.Error = ex.Message;
+                }
+
+                results.Add(result);
             }
 
-            if (!Directory.Exists(folderPath))
-            {
-                return NotFound("Folder does not exist.");
-            }
-
-            try
-            {
-                Directory.Delete(folderPath, recursive: true);
-                return Ok(new { Message = "Folder deleted successfully.", Path = request.Path });
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"Error deleting folder: {ex.Message}");
-                return StatusCode(500, "Internal server error during folder deletion.");
-            }
+            return Ok(new { Results = results });
         }
+
+
 
         #endregion
 
-     
+
 
         #region Delete File Endpoint
         [HttpPost("delete-file")]
@@ -1534,57 +1608,91 @@ namespace DocBox.Controllers
         public async Task<IActionResult> DeleteFile([FromBody] DeleteFileRequest request)
         {
             var user = await GetAuthenticatedUserAsync();
-            if (user == null)
-            {
-                return Unauthorized();
-            }
+            if (user == null) return Unauthorized();
 
-            var filePath = request.Path;
             var userFolderPath = GetUserFolderPath(user);
-            var fullFilePath = Path.Combine(userFolderPath, filePath);
+            var results = new List<FileOperationResult>();
+            var trashedFiles = new List<TrashedFile>();
+            var fileSharingIds = new List<int>();
 
-            if (!System.IO.File.Exists(fullFilePath))
+            foreach (var path in request.Path)
             {
-                return NotFound("File not found.");
+                var result = new FileOperationResult { SourcePath = path };
+
+                try
+                {
+                    var fullPath = Path.Combine(userFolderPath, path);
+                    fullPath = Path.GetFullPath(fullPath);
+
+                    if (!System.IO.File.Exists(fullPath))
+                    {
+                        result.Error = "File not found";
+                        results.Add(result);
+                        continue;
+                    }
+
+                    // Revoke sharing
+                    var shares = await _context.FileSharings
+                        .Where(fs => fs.FilePath == path)
+                        .ToListAsync();
+
+                    fileSharingIds.AddRange(shares.Select(s => s.FileSharingId));
+
+                    // Remove versions
+                    var versions = await _context.FileVersions
+                        .Where(fv => fv.FilePath == Path.GetFileName(path))
+                        .ToListAsync();
+                    _context.FileVersions.RemoveRange(versions);
+
+                    // Move to trash
+                    var trashedFolder = Path.Combine(userFolderPath, "trashed");
+                    Directory.CreateDirectory(trashedFolder);
+
+                    var trashedPath = Path.Combine(trashedFolder, Path.GetFileName(path));
+                    System.IO.File.Move(fullPath, trashedPath, true);
+
+                    trashedFiles.Add(new TrashedFile
+                    {
+                        FilePath = path,
+                        DeletedAt = DateTime.UtcNow,
+                        UserId = user.UserId.ToString()
+                    });
+
+                    result.Success = true;
+                    result.Message = "File deleted successfully";
+                }
+                catch (Exception ex)
+                {
+                    result.Error = ex.Message;
+                }
+
+                results.Add(result);
             }
 
-            // Revoke file sharing
-            var fileSharingEntries = _context.FileSharings.Where(fs => fs.FilePath == filePath).ToList();
-            foreach (var fileSharingEntry in fileSharingEntries)
+            // Batch database operations
+            if (fileSharingIds.Any())
             {
-                var fileAccessControlEntries = _context.FileAccessControls.Where(fac => fac.FileSharingId == fileSharingEntry.FileSharingId).ToList();
-                _context.FileAccessControls.RemoveRange(fileAccessControlEntries);
-            }
-            _context.FileSharings.RemoveRange(fileSharingEntries);
+                var accessControls = await _context.FileAccessControls
+                    .Where(fac => fileSharingIds.Contains(fac.FileSharingId))
+                    .ToListAsync();
 
-            // Remove from file version table
-            var fileVersions = _context.FileVersions.Where(fv => fv.FilePath == filePath).ToList();
-            _context.FileVersions.RemoveRange(fileVersions);
-
-            // Move file to trashed folder
-            var trashedFolderPath = Path.Combine(userFolderPath, "trashed");
-            if (!Directory.Exists(trashedFolderPath))
-            {
-                Directory.CreateDirectory(trashedFolderPath);
+                _context.FileAccessControls.RemoveRange(accessControls);
+                _context.FileSharings.RemoveRange(
+                    await _context.FileSharings
+                        .Where(fs => fileSharingIds.Contains(fs.FileSharingId))
+                        .ToListAsync());
             }
 
-            var trashedFilePath = Path.Combine(trashedFolderPath, Path.GetFileName(filePath));
-            System.IO.File.Move(fullFilePath, trashedFilePath);
-
-            // Save the file path to the TrashedFiles table
-            var trashedFile = new TrashedFile
+            if (trashedFiles.Any())
             {
-                FilePath = filePath,
-                DeletedAt = DateTime.UtcNow,
-                UserId = user.UserId.ToString()
-            };
-            _context.TrashedFiles.Add(trashedFile);
+                await _context.TrashedFiles.AddRangeAsync(trashedFiles);
+            }
 
-            // Save changes to the database
             await _context.SaveChangesAsync();
 
-            return Ok("File deleted and moved to trashed folder.");
+            return Ok(new { Results = results });
         }
+    
        
 
 
@@ -1829,35 +1937,72 @@ namespace DocBox.Controllers
 
             try
             {
-                var archiveName = string.IsNullOrWhiteSpace(request.ArchiveName)
-                    ? "archive.zip"
-                    : (request.ArchiveName.EndsWith(".zip") ? request.ArchiveName : request.ArchiveName + ".zip");
+                // Validate and create target directory
+                var targetDirectory = string.IsNullOrEmpty(request.path)
+                    ? userFolderPath
+                    : Path.Combine(userFolderPath, request.path);
 
-                var archivePath = Path.Combine(userFolderPath, archiveName);
+                targetDirectory = Path.GetFullPath(targetDirectory);
+                if (!targetDirectory.StartsWith(userFolderPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    return BadRequest("Invalid archive path specified.");
+                }
+
+                Directory.CreateDirectory(targetDirectory);
+
+                // Generate archive name
+                var archiveName = string.IsNullOrWhiteSpace(request.ArchiveName)
+                    ? $"archive-{DateTime.Now:yyyyMMdd-HHmmss}.zip"
+                    : request.ArchiveName;
+
+                if (!archiveName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+                {
+                    archiveName += ".zip";
+                }
+
+                var archivePath = Path.Combine(targetDirectory, archiveName);
 
                 using (var archiveStream = new FileStream(archivePath, FileMode.Create))
                 using (var archive = new ZipArchive(archiveStream, ZipArchiveMode.Create))
                 {
-                    foreach (var filePath in request.FilePaths)
+                    foreach (var relativePath in request.FilePaths)
                     {
-                        var fullFilePath = Path.Combine(userFolderPath, filePath);
+                        var fullPath = Path.Combine(userFolderPath, relativePath);
+                        fullPath = Path.GetFullPath(fullPath);
 
-                        fullFilePath = Path.GetFullPath(fullFilePath);
-                        if (!fullFilePath.StartsWith(userFolderPath, StringComparison.OrdinalIgnoreCase))
+                        // Security validation
+                        if (!fullPath.StartsWith(userFolderPath, StringComparison.OrdinalIgnoreCase))
                         {
-                            return BadRequest("Invalid file path.");
+                            return BadRequest($"Invalid path: {relativePath}");
                         }
 
-                        if (!System.IO.File.Exists(fullFilePath))
+                        if (Directory.Exists(fullPath))
                         {
-                            return NotFound($"File not found: {filePath}");
+                            // Add entire directory recursively
+                            var directoryInfo = new DirectoryInfo(fullPath);
+                            foreach (var file in directoryInfo.GetFiles("*", SearchOption.AllDirectories))
+                            {
+                                AddFileToArchive(archive, file, userFolderPath);
+                            }
                         }
-
-                        archive.CreateEntryFromFile(fullFilePath, Path.GetFileName(filePath), CompressionLevel.Optimal);
+                        else if (System.IO.File.Exists(fullPath))
+                        {
+                            // Add single file
+                            AddFileToArchive(archive, new FileInfo(fullPath), userFolderPath);
+                        }
+                        else
+                        {
+                            return NotFound($"Path not found: {relativePath}");
+                        }
                     }
                 }
 
-                return Ok(new { Message = "Files archived successfully.", ArchivePath = archiveName });
+                return Ok(new
+                {
+                    Message = "Files archived successfully.",
+                    ArchivePath = Path.GetRelativePath(userFolderPath, archivePath),
+                    Size = GetHumanReadableFileSize(new FileInfo(archivePath).Length)
+                });
             }
             catch (Exception ex)
             {
@@ -1866,6 +2011,17 @@ namespace DocBox.Controllers
             }
         }
 
+        private void AddFileToArchive(ZipArchive archive, FileInfo file, string rootPath)
+        {
+            var relativePath = Path.GetRelativePath(rootPath, file.FullName);
+            var entry = archive.CreateEntry(relativePath, CompressionLevel.Optimal);
+
+            using (var entryStream = entry.Open())
+            using (var fileStream = file.OpenRead())
+            {
+                fileStream.CopyTo(entryStream);
+            }
+        }
 
 
         #endregion

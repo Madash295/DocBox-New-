@@ -2,7 +2,7 @@
 {
     public class DeleteFileRequest
     {
-        public string Path { get; set; }
+        public  List <string> Path { get; set; }
 
 
     }

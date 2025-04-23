@@ -51,7 +51,7 @@ builder.Services.AddCors(options =>
     //});
     options.AddPolicy("AllowAll", builder =>
     {
-        builder.WithOrigins("http://127.0.0.1:5500", "http://localhost:80") // Frontend and Docker origins
+        builder.WithOrigins("http://127.0.0.1:5500", "http://localhost:80", "http://localhost:4200") // Frontend and Docker origins
                .AllowAnyHeader()
                .AllowAnyMethod()
                .AllowCredentials();
