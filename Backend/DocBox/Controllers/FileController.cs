@@ -344,6 +344,144 @@ namespace DocBox.Controllers
 
         #region Open File Endpoint
 
+        [HttpGet("open-viewfile")]
+        public async Task<IActionResult> OpenviewFile([FromQuery] string path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return BadRequest("File path is required.");
+            }
+
+            var user = await GetAuthenticatedUserAsync();
+            if (user == null)
+            {
+                return Unauthorized("User not found.");
+            }
+
+            var userFolderPath = GetUserFolderPath(user);
+            var fullPath = Path.Combine(userFolderPath, path);
+
+            fullPath = Path.GetFullPath(fullPath);
+            if (!fullPath.StartsWith(userFolderPath, StringComparison.OrdinalIgnoreCase))
+            {
+                return BadRequest("Invalid file path.");
+            }
+
+            if (!System.IO.File.Exists(fullPath))
+            {
+                return NotFound("File does not exist.");
+            }
+
+            try
+            {
+                var fileInfo = new FileInfo(fullPath);
+                var fileType = GetFileType(fileInfo.Extension);
+
+                if (fileType == null)
+                {
+                    return BadRequest("Unsupported file type.");
+                }
+
+                var hostUrl = $"{Request.Scheme}://{Request.Host}";
+
+                var latestVersion = await _context.FileVersions
+            .Where(v => v.FilePath == fileInfo.Name)
+            .MaxAsync(v => (int?)v.Version) ?? 1;
+                var relativePath = Path.GetRelativePath(userFolderPath, fullPath);
+                var documentKey = GenerateDocumentKey(relativePath, user.UserId, latestVersion);
+
+
+
+                var cacheEntryOptions = new MemoryCacheEntryOptions()
+                    .SetAbsoluteExpiration(TimeSpan.FromMinutes(15));
+
+                _memoryCache.Set(documentKey, new { userId = user.UserId, filePath = path, ownerId = user.UserId, version = latestVersion }, cacheEntryOptions);
+
+
+                var downloadToken = GenerateDownloadToken(path, user.UserId);
+
+                var document = new Dictionary<string, object>
+                {
+                    ["fileType"] = fileType,
+                    ["key"] = documentKey, // Use the generated key
+                    ["title"] = fileInfo.Name,
+                    ["filePath"] = path,
+                    ["url"] = $"{hostUrl}/api/File/files/{Uri.EscapeDataString(path)}?token={downloadToken}",
+                    ["permissions"] = new Dictionary<string, object>
+                    {
+                        ["edit"] = false,
+                        
+
+
+                    }
+                };
+
+                var editorConfig = new Dictionary<string, object>
+                {
+                    ["callbackUrl"] = $"{hostUrl}/api/File/save",
+                    ["user"] = new Dictionary<string, object>
+                    {
+                        ["id"] = user.UserId.ToString(),
+                        ["name"] = user.Username
+                    },
+                    ["customization"] = new Dictionary<string, object>
+                    {
+                        ["chat"] = true,
+                        ["comments"] = true,
+                        ["zoom"] = 100
+                    }
+                };
+
+                var documentType = GetDocumentType(fileType);
+
+
+                var tokenPayload = new Dictionary<string, object>
+                {
+                    ["filePath"] = path,
+                    ["userId"] = user.UserId,
+                    ["documentType"] = documentType,
+                    ["document"] = document,
+                    ["editorConfig"] = editorConfig,
+                    ["exp"] = DateTimeOffset.UtcNow.AddMinutes(15).ToUnixTimeSeconds()
+                };
+
+
+                var token = JwtManager.Encode(tokenPayload);
+
+
+                document["token"] = token;
+                editorConfig["token"] = token;
+
+                var documentData = new Dictionary<string, object>
+                {
+                    ["type"] = "desktop",
+                    ["document"] = document,
+                    ["editorConfig"] = editorConfig,
+                    ["documentType"] = documentType
+                };
+
+                Console.WriteLine($"documentData: {JsonConvert.SerializeObject(documentData)}");
+
+                return Ok(new
+                {
+                    token = token,
+                    documentData = documentData
+                });
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Error opening file: {ex.Message}");
+                return StatusCode(500, "Internal server error while opening the file.");
+            }
+        }
+
+
+
+
+
+
+
+
         [HttpGet("open-file")]
         public async Task<IActionResult> OpenFile([FromQuery] string path)
         {
@@ -2035,16 +2173,22 @@ namespace DocBox.Controllers
             var user = await GetAuthenticatedUserAsync();
             var userFolderPath = GetUserFolderPath(user);
             var results = new ConcurrentBag<SearchResult>();
+            var versionsDir = Path.Combine(userFolderPath, "versions");
+            var trashedDir = Path.Combine(userFolderPath, "trashed");
+
 
             // 1. First search filenames using regex (always)
             var fileMatches = Directory.GetFiles(userFolderPath, "*.*", SearchOption.AllDirectories)
-                .Where(file => Regex.IsMatch(Path.GetFileName(file), query, RegexOptions.IgnoreCase))
-                .Select(file => new SearchResult
-                {
-                    FileName = Path.GetFileName(file),
-                    RelativePath = Path.GetRelativePath(userFolderPath, file),
-                    MatchLocations = new List<string> { "filename" }
-                });
+        .Where(file =>
+            !file.StartsWith(versionsDir, StringComparison.OrdinalIgnoreCase) &&
+            !file.StartsWith(trashedDir, StringComparison.OrdinalIgnoreCase) &&
+            Regex.IsMatch(Path.GetFileName(file), query, RegexOptions.IgnoreCase))
+        .Select(file => new SearchResult
+        {
+            FileName = Path.GetFileName(file),
+            RelativePath = Path.GetRelativePath(userFolderPath, file),
+            MatchLocations = new List<string> { "filename" }
+        });
 
             foreach (var match in fileMatches)
             {
@@ -2054,10 +2198,13 @@ namespace DocBox.Controllers
             // 2. Search content if requested
             if (searchWithinFiles)
             {
-                
+
 
                 var contentFiles = Directory.GetFiles(userFolderPath, "*.*", SearchOption.AllDirectories)
-                    .Where(file => _allowedExtensions.Contains(Path.GetExtension(file).ToLower()));
+             .Where(file =>
+                 !file.StartsWith(versionsDir, StringComparison.OrdinalIgnoreCase) &&
+                 !file.StartsWith(trashedDir, StringComparison.OrdinalIgnoreCase) &&
+                 _allowedExtensions.Contains(Path.GetExtension(file).ToLower()));
 
                 Parallel.ForEach(contentFiles, file =>
                 {
