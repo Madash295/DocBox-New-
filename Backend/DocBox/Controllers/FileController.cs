@@ -150,16 +150,32 @@ namespace DocBox.Controllers
         //    //var keyString = $"{fullPath}_{lastWriteTicks}";
         //    //return Convert.ToBase64String(Encoding.UTF8.GetBytes(keyString));
 
-           
+
         //        var keyString = $"{ownerId}_{fullPath}";
         //        return Convert.ToBase64String(Encoding.UTF8.GetBytes(keyString));
-            
+
         //}
 
-        private string GenerateDocumentKey(string fullPath, int ownerId, int version)
+        //private string GenerateDocumentKey(string fullPath, int ownerId, int version)
+        //{
+        //    var versionedPath = $"{fullPath}?version={version}";
+        //    return Convert.ToBase64String(Encoding.UTF8.GetBytes($"{ownerId}_{versionedPath}"));
+        //}
+        private string GenerateDocumentKey(string relativePath, int ownerId, int version)
         {
-            var versionedPath = $"{fullPath}?version={version}";
-            return Convert.ToBase64String(Encoding.UTF8.GetBytes($"{ownerId}_{versionedPath}"));
+            var sanitizedPath = Regex.Replace(relativePath, @"[^a-zA-Z0-9\-_.]", "_");
+            var versionedPath = $"{sanitizedPath}?version={version}";
+            var base64 = Convert.ToBase64String(Encoding.UTF8.GetBytes($"{ownerId}_{versionedPath}"));
+
+            // Make URL-safe and trim padding
+            return base64.TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        }
+
+
+
+        private bool IsValidDocumentKey(string key)
+        {
+            return Regex.IsMatch(key, @"^[a-zA-Z0-9\-_]+$");
         }
 
         private string? GetFileType(string extension)
@@ -167,8 +183,10 @@ namespace DocBox.Controllers
             return extension.ToLower() switch
             {
                 ".docx" => "docx",
+                ".doc" => "doc",
                 ".xlsx" => "xlsx",
                 ".pptx" => "pptx",
+                ".ppt" => "ppt",
                 ".pdf" => "pdf",
                 ".txt" => "txt",
                 ".csv" => "csv",
@@ -186,6 +204,24 @@ namespace DocBox.Controllers
                 _ => "text"
             };
         }
+
+        private string SanitizeVersionFolderName(string relativeFilePath)
+        {
+            // Convert path separators to underscores and handle invalid chars
+            var safePath = relativeFilePath
+            .Replace(Path.DirectorySeparatorChar.ToString(), "__")
+            .Replace(Path.AltDirectorySeparatorChar.ToString(), "__");
+
+            var invalidChars = Path.GetInvalidFileNameChars();
+            return new string(safePath
+                .Select(c => invalidChars.Contains(c) ? '_' : c)
+                .ToArray());
+        }
+
+
+
+
+
 
         private bool IsValidFileName(string fileName)
         {
@@ -296,8 +332,10 @@ namespace DocBox.Controllers
                 using (var stream = new FileStream(fullPath, FileMode.CreateNew)) { }
 
                 // ✅ Create versions folder
-                var safeFolderName = SanitizeForFolderName(sanitizedFileName);
-                var versionFolder = Path.Combine(userFolderPath, "versions", safeFolderName);
+             //   var safeFolderName = SanitizeForFolderName(sanitizedFileName);
+                var relativeFilePath = Path.GetRelativePath(userFolderPath, fullPath);
+                var versionFolderName = SanitizeVersionFolderName(relativeFilePath);
+                var versionFolder = Path.Combine(userFolderPath, "versions", versionFolderName);
                 Directory.CreateDirectory(versionFolder);
 
                 // ✅ Save initial .bak backup (Version 1)
@@ -318,7 +356,7 @@ namespace DocBox.Controllers
                 // ✅ Store in database
                 var newVersion = new Models.FileVersion
                 {
-                    FilePath = sanitizedFileName,
+                    FilePath = Path.GetRelativePath(userFolderPath, fullPath),
                     Version = 1,
                     Created = DateTime.UtcNow,
                     Content = await System.IO.File.ReadAllBytesAsync(fullPath),
@@ -799,9 +837,11 @@ namespace DocBox.Controllers
             var user = await GetAuthenticatedUserAsync();
             if (user == null) return Unauthorized("User not found.");
 
+
             var userFolderPath = GetUserFolderPath(user);
-            var safeFolderName = SanitizeForFolderName(filePath);
-            var versionFolder = Path.Combine(userFolderPath, "versions", safeFolderName);
+            var relativeFilePath = filePath; // Assuming path is relative
+            var versionFolderName = SanitizeVersionFolderName(relativeFilePath);
+            var versionFolder = Path.Combine(userFolderPath, "versions", versionFolderName);
 
             if (!Directory.Exists(versionFolder))
             {
@@ -983,8 +1023,9 @@ namespace DocBox.Controllers
             }
 
             var userFolderPath = GetUserFolderPath(user);
-            var safeFolderName = SanitizeForFolderName(fileName);
-            var versionFolder = Path.Combine(userFolderPath, "versions", safeFolderName);
+            var relativeFilePath = filePath;
+            var versionFolderName = SanitizeVersionFolderName(relativeFilePath);
+            var versionFolder = Path.Combine(userFolderPath, "versions", versionFolderName);
             var fullFilePath = Path.Combine(userFolderPath, fileName);
 
             if (!Directory.Exists(versionFolder))
@@ -1307,8 +1348,9 @@ namespace DocBox.Controllers
 
                 var ownerFolderPath = GetUserFolderPath(owner);
                 var fullPath = Path.Combine(ownerFolderPath, filePath);
-                var safeFolderName = SanitizeForFolderName(filePath);
-                var versionFolder = Path.Combine(ownerFolderPath, "versions", safeFolderName);
+                var relativeFilePath = Path.GetRelativePath(ownerFolderPath, fullPath);
+                var versionFolderName = SanitizeVersionFolderName(relativeFilePath);
+                var versionFolder = Path.Combine(ownerFolderPath, "versions", versionFolderName);
 
                 Directory.CreateDirectory(versionFolder);
 
@@ -1537,97 +1579,100 @@ namespace DocBox.Controllers
         {
             if (files == null || files.Count == 0)
             {
-                return BadRequest("No files uploaded.");
+                return BadRequest("No files were uploaded.");
+            }
+
+            if (string.IsNullOrEmpty(path))
+            {
+                return BadRequest("Target path is required.");
             }
 
             var user = await GetAuthenticatedUserAsync();
             if (user == null)
             {
-                return Unauthorized("User not found.");
+                return Unauthorized();
             }
 
             var userFolderPath = GetUserFolderPath(user);
+            var targetDirectory = Path.Combine(userFolderPath, path);
 
-            try
+            if (!Directory.Exists(targetDirectory))
             {
-                foreach (var file in files)
+                Directory.CreateDirectory(targetDirectory);
+            }
+
+
+
+
+
+            foreach (var file in files)
+            {
+                var originalFileName = file.FileName;
+                var fileExtension = Path.GetExtension(originalFileName);
+                var fileNameWithoutExtension = Path.GetFileNameWithoutExtension(originalFileName);
+                var targetFilePath = Path.Combine(targetDirectory, originalFileName);
+
+                // Handle duplicate files
+                int counter = 1;
+                while (System.IO.File.Exists(targetFilePath))
                 {
-                    var fileName = Path.GetFileName(file.FileName);
-                    if (string.IsNullOrEmpty(fileName))
-                    {
-                        return BadRequest("Invalid file name.");
-                    }
+                    var newFileName = $"{fileNameWithoutExtension}-({counter}){fileExtension}";
+                    targetFilePath = Path.Combine(targetDirectory, newFileName);
+                    counter++;
+                }
 
-                    var extension = Path.GetExtension(fileName).ToLowerInvariant();
-                    if (!_allowedExtensions.Contains(extension))
-                    {
-                        return BadRequest($"File type '{extension}' is not allowed.");
-                    }
+                // Save the file
+                using (var stream = new FileStream(targetFilePath, FileMode.Create))
+                {
+                    await file.CopyToAsync(stream);
+                }
 
-                    // Construct target directory
-                    var targetDirectory = string.IsNullOrEmpty(path)
-                        ? userFolderPath
-                        : Path.Combine(userFolderPath, path);
+                // Versioning implementation starts here
+                try
+                {
+                    // Get relative path from user's root folder
+                    var relativeFilePath = Path.GetRelativePath(userFolderPath, targetFilePath);
 
-                    targetDirectory = Path.GetFullPath(targetDirectory);
-                    if (!targetDirectory.StartsWith(userFolderPath, StringComparison.OrdinalIgnoreCase))
-                    {
-                        return BadRequest("Invalid path specified.");
-                    }
-
-                    // Ensure target directory exists
-                    Directory.CreateDirectory(targetDirectory);
-
-                    var fullPath = Path.Combine(targetDirectory, fileName);
-
-                    // Handle existing files (optional: add overwrite parameter)
-                    if (System.IO.File.Exists(fullPath))
-                    {
-                        // For this example, we'll skip existing files; adjust as needed
-                        continue;
-                    }
-
-                    using (var stream = new FileStream(fullPath, FileMode.Create))
-                    {
-                        await file.CopyToAsync(stream);
-                    }
-
-                    // Versioning code (remains unchanged)
-                    var safeFolderName = SanitizeForFolderName(fileName);
-                    var versionFolder = Path.Combine(userFolderPath, "versions", safeFolderName);
+                    // Generate version folder name
+                    var versionFolderName = SanitizeVersionFolderName(relativeFilePath);
+                    var versionFolder = Path.Combine(userFolderPath, "versions", versionFolderName);
                     Directory.CreateDirectory(versionFolder);
 
+                    // Save initial version (1.bak)
                     var versionedFilePath = Path.Combine(versionFolder, "1.bak");
-                    System.IO.File.Copy(fullPath, versionedFilePath, true);
+                    System.IO.File.Copy(targetFilePath, versionedFilePath, true);
 
+                    // Create empty changes zip
                     var changesZipPath = Path.Combine(versionFolder, "1-changes.zip");
                     using (var zip = ZipFile.Open(changesZipPath, ZipArchiveMode.Create)) { }
 
-                    var documentKey = GenerateDocumentKey(fullPath, user.UserId, 1);
+                    // Generate and save document key
+                    var documentKey = GenerateDocumentKey(relativeFilePath, user.UserId, 1);
                     var keyFilePath = Path.Combine(versionFolder, "1-key.txt");
-                    System.IO.File.WriteAllText(keyFilePath, documentKey);
+                    await System.IO.File.WriteAllTextAsync(keyFilePath, documentKey);
 
+                    // Store in database
                     var newVersion = new Models.FileVersion
                     {
-                        FilePath = fileName,
+                        FilePath = relativeFilePath,
                         Version = 1,
                         Created = DateTime.UtcNow,
-                        Content = await System.IO.File.ReadAllBytesAsync(fullPath),
+                        Content = await System.IO.File.ReadAllBytesAsync(targetFilePath),
                         UserId = user.UserId
                     };
-
                     _context.FileVersions.Add(newVersion);
                 }
+                catch (Exception ex)
+                {
+                    // Handle versioning errors without blocking upload
+                    Console.WriteLine($"Versioning failed for {targetFilePath}: {ex.Message}");
+                }
+            }
 
-                await _context.SaveChangesAsync();
-                return Ok(new { Message = "Files uploaded successfully." });
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"Error uploading files: {ex.Message}");
-                return StatusCode(500, "Internal server error during file upload.");
-            }
+            await _context.SaveChangesAsync();
+            return Ok("Files uploaded successfully.");
         }
+
 
         #endregion
 
@@ -2325,7 +2370,7 @@ namespace DocBox.Controllers
 
         private bool IsDocxFile(string extension)
         {
-            return extension == ".docx";
+            return extension == ".docx" || extension == ".doc";
         }
 
         private bool IsPptxFile(string extension)
@@ -2595,12 +2640,29 @@ namespace DocBox.Controllers
             var summary = await GetGeminiSummary(fileContent);
             return Ok(summary);
         }
-
         private async Task<string> GetGeminiSummary(string text)
         {
             var apiKey = _configuration["GeminiApi:Key"];
             var url = $"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={apiKey}";
 
+            // Structured prompt with clear formatting instructions
+            var prompt = $@"Analyze the following document and provide a structured summary :
+                    Summary:
+                    - Concise key points in bullet form or pargragh with heading 
+                    - Focus on main ideas and important details
+                    - Use clear, professional language
+                    Conclusion:
+                    - Final observations or recommendations
+                    - Overall significance of the content
+
+                    Avoid these phrases:
+                    - 'This document discusses...'
+                    - 'The text talks about...'
+                    - 'In this file...'
+                    - Any conversational language
+
+                    Document Content:
+{text}";
 
             using (var httpClient = new HttpClient())
             {
@@ -2612,24 +2674,34 @@ namespace DocBox.Controllers
                 {
                     parts = new[]
                     {
-                        new { text = text }
+                        new { text = prompt }
                     }
                 }
-            }
+            },
+                    generationConfig = new
+                    {
+                        temperature = 0.3,
+                        topP = 0.8,
+                        maxOutputTokens = 512
+                    }
                 };
 
-                var content = new StringContent(JsonConvert.SerializeObject(requestBody), Encoding.UTF8, "application/json");
+                var content = new StringContent(JsonConvert.SerializeObject(requestBody),
+                              Encoding.UTF8,
+                              "application/json");
+
                 var response = await httpClient.PostAsync(url, content);
 
                 if (!response.IsSuccessStatusCode)
                 {
-                    throw new Exception($"Error calling Gemini API: {response.StatusCode} - {await response.Content.ReadAsStringAsync()}");
+                    throw new Exception($"Gemini API error: {response.StatusCode}");
                 }
 
                 var responseContent = await response.Content.ReadAsStringAsync();
                 var result = JsonConvert.DeserializeObject<dynamic>(responseContent);
 
-                return result?.candidates?[0]?.content?.parts?[0]?.text ?? "No summary available.";
+                return result?.candidates?[0]?.content?.parts?[0]?.text?.ToString()?.Trim()
+                       ?? "Summary unavailable";
             }
         }
 
