@@ -23,7 +23,11 @@ using DocumentFormat.OpenXml.Spreadsheet;
 using FileSharing = DocBox.Models.FileSharing;
 using System.Collections.Concurrent;
 using Microsoft.AspNetCore.Cors;
+using UglyToad.PdfPig;
 using FuzzySharp;
+using SixLabors.ImageSharp.Processing;
+using SixLabors.ImageSharp;
+using UglyToad.PdfPig.XObjects;
 
 
 
@@ -2406,21 +2410,66 @@ namespace DocBox.Controllers
 
         private string ExtractTextFromPdf(string pdfPath, bool includeImages)
         {
-            var pdf = PdfDocument.FromFile(pdfPath);
-            var text = pdf.ExtractAllText();
 
-            if (includeImages)
+            var text = new StringBuilder();
+            var tempFolder = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
+
+            try
             {
-                foreach (var image in pdf.ExtractAllImages())
+                Directory.CreateDirectory(tempFolder);
+                using (var document = UglyToad.PdfPig.PdfDocument.Open(pdfPath))
                 {
-                    var tempImagePath = Path.GetTempFileName();
-                    image.SaveAs(tempImagePath);
-                    text += ExtractTextFromImage(tempImagePath);
-                    System.IO.File.Delete(tempImagePath);
+                    // Extract text
+                    foreach (var page in document.GetPages())
+                    {
+                        text.AppendLine(page.Text);
+                    }
+
+                    // Extract images
+                    if (includeImages)
+                    {
+                        var images = new List<byte[]>();
+                        foreach (var page in document.GetPages())
+                        {
+                            foreach (var image in page.GetImages())
+                            {
+                                if (image is XObjectImage xObjectImage)
+                                {
+                                    images.Add(xObjectImage.RawBytes.ToArray());
+                                }
+                            }
+                        }
+
+                        // Process images
+                        text.AppendLine("\n[IMAGE CONTENT]");
+                        foreach (var (imgBytes, index) in images.Select((b, i) => (b, i)))
+                        {
+                            var tempPath = Path.Combine(tempFolder, $"img_{index}.png");
+                            ProcessImage(imgBytes, tempPath);
+                            text.AppendLine(ExtractTextFromImage(tempPath));
+                        }
+                    }
                 }
             }
+            finally
+            {
+                Directory.Delete(tempFolder, true);
+            }
 
-            return text;
+            return text.ToString();
+        }
+
+
+            private void ProcessImage(byte[] imageBytes, string outputPath)
+        {
+            using var image = SixLabors.ImageSharp.Image.Load(imageBytes);
+
+            // Preprocess for better OCR
+            image.Mutate(x => x
+                 .Grayscale()
+                 .Contrast(1.2f).GaussianSharpen(1.1f));
+
+            image.Save(outputPath);
         }
 
         private string ExtractTextFromDocx(string docxPath, bool includeImages)
@@ -2618,7 +2667,7 @@ namespace DocBox.Controllers
             }
             else if (IsPdfFile(extension))
             {
-                fileContent = ExtractTextFromPdf(filePath, false);
+                fileContent = ExtractTextFromPdf(filePath, true);
             }
             else if (IsDocxFile(extension))
             {
