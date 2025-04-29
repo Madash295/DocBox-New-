@@ -28,6 +28,7 @@ using FuzzySharp;
 using SixLabors.ImageSharp.Processing;
 using SixLabors.ImageSharp;
 using UglyToad.PdfPig.XObjects;
+using DocumentFormat.OpenXml.InkML;
 
 
 
@@ -806,6 +807,31 @@ namespace DocBox.Controllers
 
                 var token = JwtManager.Encode(tokenPayload);
 
+                if (accessControl?.AccessType.AccessName == "ViewOnce")
+                {
+                    // Check if temporary revocation flag exists
+                    var cacheKey = $"viewonce_{fileSharingId}";
+                    if (_memoryCache.TryGetValue(cacheKey, out _))
+                    {
+                        _context.FileAccessControls.Remove(accessControl);
+                        _context.FileSharings.Remove(fileAccess);
+                        await _context.SaveChangesAsync();
+                        return StatusCode(403, "This single-use link has already been accessed");
+                       
+                    }
+
+                   
+                    _memoryCache.Set(cacheKey, true, TimeSpan.FromMinutes(5));
+
+                   
+                    _ = Task.Run(async () =>
+                    {
+                        await Task.Delay(TimeSpan.FromMinutes(0.5)); // Allow time for download
+                        _context.FileAccessControls.Remove(accessControl);
+                        _context.FileSharings.Remove(fileAccess);
+                        await _context.SaveChangesAsync();
+                    });
+                }
                 // Final response
                 return Ok(new
                 {
