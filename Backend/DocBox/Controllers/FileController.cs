@@ -351,8 +351,8 @@ namespace DocBox.Controllers
                 using (var zip = ZipFile.Open(changesZipPath, ZipArchiveMode.Create)) { }
 
                 Console.WriteLine($"Empty changes.zip created: {changesZipPath}");
-
-                var documentKey = GenerateDocumentKey(fullPath,user.UserId,1);
+               
+                var documentKey = GenerateDocumentKey(relativeFilePath,user.UserId,1);
                 var keyFilePath = Path.Combine(versionFolder, "1-key.txt");
                 System.IO.File.WriteAllText(keyFilePath, documentKey);
                 Console.WriteLine($"Document key saved: {keyFilePath}");
@@ -425,11 +425,11 @@ namespace DocBox.Controllers
                 }
 
                 var hostUrl = $"{Request.Scheme}://{Request.Host}";
-
-                var latestVersion = await _context.FileVersions
-            .Where(v => v.FilePath == fileInfo.Name)
-            .MaxAsync(v => (int?)v.Version) ?? 1;
                 var relativePath = Path.GetRelativePath(userFolderPath, fullPath);
+                var latestVersion = await _context.FileVersions
+            .Where(v => v.FilePath == relativePath)
+            .MaxAsync(v => (int?)v.Version) ?? 1;
+             
                 var documentKey = GenerateDocumentKey(relativePath, user.UserId, latestVersion);
 
 
@@ -563,11 +563,11 @@ namespace DocBox.Controllers
                 }
 
                 var hostUrl = $"{Request.Scheme}://{Request.Host}";
-
-                var latestVersion = await _context.FileVersions
-            .Where(v => v.FilePath == fileInfo.Name)
-            .MaxAsync(v => (int?)v.Version) ?? 1;
                 var relativePath = Path.GetRelativePath(userFolderPath, fullPath);
+                var latestVersion = await _context.FileVersions
+            .Where(v => v.FilePath == relativePath)
+            .MaxAsync(v => (int?)v.Version) ?? 1;
+              
                 var documentKey = GenerateDocumentKey(relativePath, user.UserId, latestVersion);
 
 
@@ -746,7 +746,7 @@ namespace DocBox.Controllers
            .MaxAsync(v => (int?)v.Version) ?? 1;
                 var relativePath = Path.GetRelativePath(ownerFolderPath, fullPath);
                 // Generate version-specific key
-                var documentKey = GenerateDocumentKey(fullPath, fileAccess.OwnerUserId, latestVersion);
+                var documentKey = GenerateDocumentKey(relativePath, fileAccess.OwnerUserId, latestVersion);
 
                 // Store in cache with expiration
                 _memoryCache.Set(documentKey, new
@@ -1359,7 +1359,7 @@ namespace DocBox.Controllers
                 Directory.CreateDirectory(versionFolder);
 
                 int latestVersion = await _context.FileVersions
-                    .Where(v => v.FilePath == filePath && v.UserId == ownerId)
+                    .Where(v => v.FilePath == relativeFilePath && v.UserId == ownerId)
                     .MaxAsync(v => (int?)v.Version) ?? 0;
 
                 Console.WriteLine("LatestVersion" + latestVersion);
@@ -1388,7 +1388,7 @@ namespace DocBox.Controllers
 
                 var newVersion = new Models.FileVersion
                 {
-                    FilePath = filePath,
+                    FilePath =relativeFilePath,
                     Version = newVersionNumber,
                     Created = DateTime.UtcNow,
                     Content = fileContent,
@@ -1398,7 +1398,7 @@ namespace DocBox.Controllers
                 _context.FileVersions.Add(newVersion);
                 await _context.SaveChangesAsync();
 
-                var newDocumentKey = GenerateDocumentKey(fullPath, owner.UserId,newVersionNumber);
+                var newDocumentKey = GenerateDocumentKey(relativeFilePath, owner.UserId,newVersionNumber);
                 var keyFilePath = Path.Combine(versionFolder, $"{newVersionNumber}-key.txt");
                 System.IO.File.WriteAllText(keyFilePath, newDocumentKey);
                 var cacheEntryOptions = new MemoryCacheEntryOptions()
@@ -1409,7 +1409,7 @@ namespace DocBox.Controllers
                 _memoryCache.Set(newDocumentKey, new
                 {
                     userId = mapping.userId,
-                    filePath = filePath,
+                    filePath = relativeFilePath,
                     ownerId = ownerId,
                     version = newVersionNumber
                 }, cacheEntryOptions);
@@ -2754,10 +2754,6 @@ namespace DocBox.Controllers
             }
         }
 
-
-
-
-
         #endregion
 
 
@@ -3024,7 +3020,8 @@ namespace DocBox.Controllers
                 {
                     ["download"] = false,
                     ["print"] = false,
-                    ["edit"] = false
+                    ["edit"] = false,
+                    ["copy"] = false
                 },
                 "Editor" => new Dictionary<string, bool>
                 {
@@ -3044,6 +3041,7 @@ namespace DocBox.Controllers
                     ["download"] = true,
                     ["print"] = true,
                     ["edit"] = false,
+                   
                     ["timeRestricted"] = true
                 },
                 "StrictViewTimeShared" => new Dictionary<string, bool>
@@ -3051,6 +3049,7 @@ namespace DocBox.Controllers
                     ["download"] = false,
                     ["print"] = false,
                     ["edit"] = false,
+                     ["copy"] = false,
                     ["timeRestricted"] = true
                 },
                 _ => new Dictionary<string, bool>()
