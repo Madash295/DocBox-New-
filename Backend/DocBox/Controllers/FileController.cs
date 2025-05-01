@@ -1,5 +1,4 @@
 ﻿using DocBox.Models;
-
 using DocBox.Models.CallbackRequest;
 using DocBox.Models.FileOperations;
 
@@ -2252,7 +2251,7 @@ namespace DocBox.Controllers
             var trashedDir = Path.Combine(userFolderPath, "trashed");
 
 
-            // 1. First search filenames using regex (always)
+            // 1. First search filenames using regex
             var fileMatches = Directory.GetFiles(userFolderPath, "*.*", SearchOption.AllDirectories)
         .Where(file =>
             !file.StartsWith(versionsDir, StringComparison.OrdinalIgnoreCase) &&
@@ -2720,7 +2719,7 @@ namespace DocBox.Controllers
             var apiKey = _configuration["GeminiApi:Key"];
             var url = $"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={apiKey}";
 
-            // Structured prompt with clear formatting instructions
+           
             var prompt = $@"Analyze the following document and provide a structured summary :
                     Summary:
                     - Concise key points in bullet form or pargragh with heading 
@@ -2884,15 +2883,11 @@ namespace DocBox.Controllers
                 SuccessCount = newSharings.Count
             });
         }
-
         [HttpGet("sent-shared-files")]
         public async Task<IActionResult> GetSentSharedFiles()
         {
             var currentUser = await GetAuthenticatedUserAsync();
-            if (currentUser == null)
-            {
-                return Unauthorized("User not authenticated.");
-            }
+            if (currentUser == null) return Unauthorized("User not authenticated.");
 
             var sharedFiles = await _context.FileSharings
                 .Where(fs => fs.OwnerUserId == currentUser.UserId)
@@ -2901,46 +2896,119 @@ namespace DocBox.Controllers
                 .ThenInclude(fac => fac.AccessType)
                 .ToListAsync();
 
-            var result = sharedFiles.Select(fs => new
+            var userFolderPath = GetUserFolderPath(currentUser);
+
+            var result = sharedFiles.Select(fs =>
             {
-                FilePath = fs.FilePath,
-                FileName = Path.GetFileName(fs.FilePath),
-                AccessType = fs.FileAccessControls.FirstOrDefault()?.AccessType.AccessName,
-                Expire = fs.ExpirationTime,
-                SharedWith = fs.SharedWithUser.Username
+                var fullPath = Path.Combine(userFolderPath, fs.FilePath);
+                var isDirectory = Directory.Exists(fullPath);
+                var exists = isDirectory || System.IO.File.Exists(fullPath);
+
+                DateTime? lastModified = null;
+                string size = "—";
+                string type = "Unknown";
+
+                if (exists)
+                {
+                    if (isDirectory)
+                    {
+                        type = "Folder";
+                        lastModified = Directory.GetLastWriteTime(fullPath);
+                    }
+                    else
+                    {
+                        type = "File";
+                        var fileInfo = new FileInfo(fullPath);
+                        lastModified = fileInfo.LastWriteTime;
+                        size = GetHumanReadableFileSize(fileInfo.Length);
+                    }
+                }
+
+                return new
+                {
+                    FilePath = fs.FilePath,
+                    FileName = Path.GetFileName(fs.FilePath),
+                    Type = type,
+                    Size = size,
+                    SendToUserId = fs.SharedWithUserId,
+                    LastModified = lastModified.HasValue ?
+                        GetFormattedLastModified(lastModified.Value) : "N/A",
+                    AccessType = fs.FileAccessControls.FirstOrDefault()?.AccessType.AccessName,
+                    Expire = fs.ExpirationTime?.ToString("dd-MM-yyyy HH:mm"),
+                    SharedWith = fs.SharedWithUser.Username
+                };
             });
 
             return Ok(result);
         }
+
+
 
         [HttpGet("received-shared-files")]
         public async Task<IActionResult> GetReceivedSharedFiles()
         {
             var currentUser = await GetAuthenticatedUserAsync();
-            if (currentUser == null)
-            {
-                return Unauthorized("User not authenticated.");
-            }
+            if (currentUser == null) return Unauthorized("User not authenticated.");
 
             var receivedFiles = await _context.FileSharings
                 .Where(fs => fs.SharedWithUserId == currentUser.UserId)
                 .Include(fs => fs.OwnerUser)
+                    .ThenInclude(u => u.Company)
                 .Include(fs => fs.FileAccessControls)
                 .ThenInclude(fac => fac.AccessType)
                 .ToListAsync();
 
-            var result = receivedFiles.Select(fs => new
+            var result = receivedFiles.Select(fs =>
             {
-                OwnerUsername = fs.OwnerUser.Username,
-                FilePath = fs.FilePath,
-                AccessType = fs.FileAccessControls.FirstOrDefault()?.AccessType.AccessName,
-                Created = fs.CreatedAt,
-                Expiry = fs.ExpirationTime
+                var owner = fs.OwnerUser;
+                var ownerFolderPath = Path.Combine(
+                    Directory.GetCurrentDirectory(),
+                    "wwwroot",
+                    owner.Company.CompanyName,
+                    owner.Email
+                );
+                var fullPath = Path.Combine(ownerFolderPath, fs.FilePath);
+                var isDirectory = Directory.Exists(fullPath);
+                var exists = isDirectory || System.IO.File.Exists(fullPath);
+
+                DateTime? lastModified = null;
+                string size = "—";
+                string type = "Unknown";
+
+                if (exists)
+                {
+                    if (isDirectory)
+                    {
+                        type = "Folder";
+                        lastModified = Directory.GetLastWriteTime(fullPath);
+                    }
+                    else
+                    {
+                        type = "File";
+                        var fileInfo = new FileInfo(fullPath);
+                        lastModified = fileInfo.LastWriteTime;
+                        size = GetHumanReadableFileSize(fileInfo.Length);
+                    }
+                }
+
+                return new
+                {
+                    OwnerUsername = fs.OwnerUser.Username,
+                    FilePath = fs.FilePath,
+                    FileName = Path.GetFileName(fs.FilePath),
+                    FileSharingId = fs.FileSharingId,
+                    Type = type,
+                    Size = size,
+                    LastModified = lastModified.HasValue ?
+                        GetFormattedLastModified(lastModified.Value) : "N/A",
+                    AccessType = fs.FileAccessControls.FirstOrDefault()?.AccessType.AccessName,
+                    Created = fs.CreatedAt.ToString(),
+                    Expiry = fs.ExpirationTime?.ToString("dd-MM-yyyy HH:mm")
+                };
             });
 
             return Ok(result);
         }
-
 
         [HttpGet("can-access-file")]
         public async Task<IActionResult> CanAccessFile([FromQuery] string filePath)
