@@ -1755,7 +1755,7 @@ namespace DocBox.Controllers
 
         #region Delete Folder Endpoint
 
-        [HttpPost("delete-folder")]
+       
         [HttpPost("delete-folders")]
         public async Task<IActionResult> DeleteFolders([FromBody] DeleteFolderRequest request)
         {
@@ -1962,7 +1962,7 @@ namespace DocBox.Controllers
 
         #endregion
 
-        #region Enhanced Copy/Move Endpoints
+        #region  Copy/Move Endpoints
 
         [HttpPost("copy-files")]
         public async Task<IActionResult> CopyFiles([FromBody] FileBatchOperationRequest request)
@@ -2333,11 +2333,23 @@ namespace DocBox.Controllers
                         // Regex content search
                         else
                         {
-                            var matches = Regex.Matches(content, query, RegexOptions.IgnoreCase);
+                            var contentLower = content.ToLower();
+                            var queryLower = query.ToLower();
+                            var matches = new List<int>();
+                            int index = 0;
+
+                            // Find all occurrences of the query substring
+                            while ((index = contentLower.IndexOf(queryLower, index)) != -1)
+                            {
+                                matches.Add(index);
+                                index += queryLower.Length;
+                            }
+
                             if (matches.Count > 0)
                             {
+                                contentResult.ContentScore = 100; // Exact substring match
                                 contentResult.ContentMatchCount = matches.Count;
-                                contentResult.ContentPreview = GetRegexPreview(content, query);
+                                contentResult.ContentPreview = GetPartialMatchPreview(content, queryLower, matches);
                                 contentResult.MatchLocations.Add("content");
                             }
                         }
@@ -2614,18 +2626,28 @@ namespace DocBox.Controllers
             }
         }
 
-        private string GetRegexPreview(string content, string query, int previewLength = 100)
+        private string GetPartialMatchPreview(string content, string queryLower, List<int> matches, int previewLength = 100)
         {
             try
             {
-                var match = Regex.Match(content, query, RegexOptions.IgnoreCase);
-                if (!match.Success) return TruncateContent(content, previewLength);
-
-                var start = Math.Max(0, match.Index - previewLength / 2);
-                var end = Math.Min(content.Length, match.Index + match.Length + previewLength / 2);
+                var firstMatchIndex = matches.First();
+                var start = Math.Max(0, firstMatchIndex - previewLength / 2);
+                var end = Math.Min(content.Length, firstMatchIndex + queryLower.Length + previewLength / 2);
                 var snippet = content.Substring(start, end - start);
 
-                return $"...{snippet.Replace(match.Value, $"**{match.Value}**")}...";
+                // Highlight all matches in the snippet
+                var highlighted = new StringBuilder(snippet);
+                foreach (var matchIndex in matches)
+                {
+                    if (matchIndex >= start && matchIndex <= end)
+                    {
+                        var relativeIndex = matchIndex - start;
+                        highlighted.Insert(relativeIndex + queryLower.Length, "**");
+                        highlighted.Insert(relativeIndex, "**");
+                    }
+                }
+
+                return $"...{highlighted}...";
             }
             catch
             {
@@ -2633,7 +2655,7 @@ namespace DocBox.Controllers
             }
         }
 
-        private string GetFuzzyPreview(string content, string matchedWord, int previewLength = 100)
+            private string GetFuzzyPreview(string content, string matchedWord, int previewLength = 100)
         {
             try
             {
