@@ -242,9 +242,15 @@ namespace DocBox.Controllers
         {
             try
             {
-               
+                var currentUser = await GetAuthenticatedUserAsync();
+                if (currentUser == null)
+                {
+                    return Unauthorized("User not authenticated.");
+                }
+
                 var users = await _context.Users
-                    .Include(u => u.Company) 
+                    .Include(u => u.Company)
+                    .Where(u => u.CompanyId == currentUser.CompanyId)
                     .Select(u => new
                     {
                         UserId = u.UserId,
