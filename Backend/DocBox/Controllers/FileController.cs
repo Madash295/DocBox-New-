@@ -171,7 +171,7 @@ namespace DocBox.Controllers
             var versionedPath = $"{sanitizedPath}?version={version}";
             var base64 = Convert.ToBase64String(Encoding.UTF8.GetBytes($"{ownerId}_{versionedPath}"));
 
-            // Make URL-safe and trim padding
+            
             return base64.TrimEnd('=').Replace('+', '-').Replace('/', '_');
         }
 
@@ -211,7 +211,7 @@ namespace DocBox.Controllers
 
         private string SanitizeVersionFolderName(string relativeFilePath)
         {
-            // Convert path separators to underscores and handle invalid chars
+          
             var safePath = relativeFilePath
             .Replace(Path.DirectorySeparatorChar.ToString(), "__")
             .Replace(Path.AltDirectorySeparatorChar.ToString(), "__");
@@ -242,17 +242,17 @@ namespace DocBox.Controllers
         {
             try
             {
-                // Fetch all users with their associated company
+               
                 var users = await _context.Users
-                    .Include(u => u.Company) // Include the related Company data
+                    .Include(u => u.Company) 
                     .Select(u => new
                     {
                         UserId = u.UserId,
                         Username = u.Username,
                         Email = u.Email,
                         Role = u.Role,
-                        CompanyName = u.Company != null ? u.Company.CompanyName : "No Company", // Handle null company
-                        CreatedAt = u.CreatedAt.HasValue ? u.CreatedAt.Value.ToString("dd-MM-yy") : "N/A" // Format CreatedAt
+                        CompanyName = u.Company != null ? u.Company.CompanyName : "No Company", 
+                        CreatedAt = u.CreatedAt.HasValue ? u.CreatedAt.Value.ToString("dd-MM-yy") : "N/A" 
                     })
                     .ToListAsync();
 
@@ -335,18 +335,17 @@ namespace DocBox.Controllers
             {
                 using (var stream = new FileStream(fullPath, FileMode.CreateNew)) { }
 
-                // ✅ Create versions folder
-             //   var safeFolderName = SanitizeForFolderName(sanitizedFileName);
+                
                 var relativeFilePath = Path.GetRelativePath(userFolderPath, fullPath);
                 var versionFolderName = SanitizeVersionFolderName(relativeFilePath);
                 var versionFolder = Path.Combine(userFolderPath, "versions", versionFolderName);
                 Directory.CreateDirectory(versionFolder);
 
-                // ✅ Save initial .bak backup (Version 1)
+               
                 var versionedFilePath = Path.Combine(versionFolder, "1.bak");
                 System.IO.File.Copy(fullPath, versionedFilePath, true);
 
-                // ✅ Create an empty changes.zip file
+              
                 var changesZipPath = Path.Combine(versionFolder, "1-changes.zip");
                 using (var zip = ZipFile.Open(changesZipPath, ZipArchiveMode.Create)) { }
 
@@ -357,7 +356,7 @@ namespace DocBox.Controllers
                 System.IO.File.WriteAllText(keyFilePath, documentKey);
                 Console.WriteLine($"Document key saved: {keyFilePath}");
 
-                // ✅ Store in database
+               
                 var newVersion = new Models.FileVersion
                 {
                     FilePath = Path.GetRelativePath(userFolderPath, fullPath),
@@ -2800,7 +2799,94 @@ namespace DocBox.Controllers
                        ?? "Summary unavailable";
             }
         }
+        [HttpGet("summarize-shared-file")]
+        public async Task<IActionResult> SummarizeSharedFile([FromQuery] int fileSharingId)
+        {
+            try
+            {
+                // Authenticate the current user
+                var currentUser = await GetAuthenticatedUserAsync();
+                if (currentUser == null)
+                {
+                    return Unauthorized("User not authenticated.");
+                }
 
+                // Retrieve the file sharing record with necessary includes
+                var fileSharing = await _context.FileSharings
+                    .Include(fs => fs.OwnerUser)
+                        .ThenInclude(u => u.Company)
+                    .Include(fs => fs.FileAccessControls)
+                        .ThenInclude(fac => fac.AccessType)
+                    .FirstOrDefaultAsync(fs => fs.FileSharingId == fileSharingId && fs.SharedWithUserId == currentUser.UserId);
+
+                if (fileSharing == null)
+                {
+                    return StatusCode(403, "File not shared with you or does not exist.");
+                }
+
+                // Check access controls
+                var accessControl = fileSharing.FileAccessControls.FirstOrDefault();
+                if (accessControl == null)
+                {
+                    return StatusCode(403, "No access control found.");
+                }
+
+                // Validate time restrictions if applicable
+                var now = DateTime.UtcNow;
+                if (accessControl.AccessType.RequiresTimeRestriction == true)
+                {
+                    if (accessControl.StartTime > now || (accessControl.EndTime.HasValue && accessControl.EndTime < now))
+                    {
+                        return StatusCode(403, "Access time has expired.");
+                    }
+                }
+
+                // Get the owner's directory path
+                var owner = fileSharing.OwnerUser;
+                var ownerFolderPath = GetUserFolderPath(owner);
+                var fullPath = Path.Combine(ownerFolderPath, fileSharing.FilePath);
+
+                // Ensure the file exists and is not a directory
+                if (Directory.Exists(fullPath))
+                {
+                    return BadRequest("Cannot summarize a directory.");
+                }
+                if (!System.IO.File.Exists(fullPath))
+                {
+                    return NotFound("File not found.");
+                }
+
+                // Extract content based on file type
+                var extension = Path.GetExtension(fullPath).ToLower();
+                string content;
+                try
+                {
+                    content = extension switch
+                    {
+                        ".txt" => await System.IO.File.ReadAllTextAsync(fullPath),
+                        ".pdf" => ExtractTextFromPdf(fullPath, includeImages: false),
+                        ".docx" => ExtractTextFromDocx(fullPath, includeImages: false),
+                        ".pptx" => ExtractTextFromPptx(fullPath, includeImages: false),
+                        ".xlsx" => ExtractTextFromXlsx(fullPath, includeImages: false),
+                        _ when IsImageFile(extension) => ExtractTextFromImage(fullPath),
+                        _ => throw new NotSupportedException("Unsupported file type.")
+                    };
+                }
+                catch (Exception ex)
+                {
+                    return StatusCode(500, $"Error extracting file content: {ex.Message}");
+                }
+
+                // Generate summary using Gemini API
+                var summary = await GetGeminiSummary(content);
+                return Ok(new { Summary = summary });
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Error generating shared file summary: {ex.Message}");
+                return StatusCode(500, "An error occurred while generating the summary.");
+            }
+        }
         #endregion
 
 
