@@ -1074,35 +1074,65 @@ namespace DocBox.Controllers
                 return NotFound("Requested version not found.");
             }
 
-            // ✅ Restore version content
-            System.IO.File.Copy(versionFile, fullFilePath, true);
-            Console.WriteLine($"File restored to version {version}: {fullFilePath}");
-
-            // ✅ Create a new version entry
-            int latestVersion = await _context.FileVersions
-                .Where(v => v.FilePath == fileName)
-                .MaxAsync(v => (int?)v.Version) ?? 0;
-
-            var newVersion = new Models.FileVersion
+            try
             {
-                FilePath = fileName,
-                Version = latestVersion + 1, // ✅ Ensure versioning consistency
-                Created = DateTime.UtcNow,
-                Content = await System.IO.File.ReadAllBytesAsync(fullFilePath),
-                UserId = user.UserId
-            };
+                // Restore the file to original location
+                System.IO.File.Copy(versionFile, fullFilePath, true);
 
-            _context.FileVersions.Add(newVersion);
-            await _context.SaveChangesAsync();
+                // Get current latest version from database
+                int latestVersion = await _context.FileVersions
+                    .Where(v => v.FilePath == fileName)
+                    .MaxAsync(v => (int?)v.Version) ?? 0;
 
-            return Ok(new
+                // Calculate new version number
+                int newVersionNumber = latestVersion + 1;
+
+                // Create new version file in versions folder
+                var newVersionPath = Path.Combine(versionFolder, $"{newVersionNumber}.bak");
+                System.IO.File.Copy(fullFilePath, newVersionPath);
+
+                // Generate and save new document key
+                var newDocumentKey = GenerateDocumentKey(relativeFilePath, user.UserId, newVersionNumber);
+                var keyFilePath = Path.Combine(versionFolder, $"{newVersionNumber}-key.txt");
+                System.IO.File.WriteAllText(keyFilePath, newDocumentKey);
+
+                // Update cache with new key
+                var cacheEntryOptions = new MemoryCacheEntryOptions()
+                    .SetAbsoluteExpiration(TimeSpan.FromMinutes(15));
+                _memoryCache.Set(newDocumentKey, new
+                {
+                    userId = user.UserId,
+                    filePath = relativeFilePath,
+                    ownerId = user.UserId,
+                    version = newVersionNumber
+                }, cacheEntryOptions);
+
+                // Create database entry for new version
+                var newVersion = new Models.FileVersion
+                {
+                    FilePath = fileName,
+                    Version = newVersionNumber,
+                    Created = DateTime.UtcNow,
+                    Content = await System.IO.File.ReadAllBytesAsync(fullFilePath),
+                    UserId = user.UserId
+                };
+
+                _context.FileVersions.Add(newVersion);
+                await _context.SaveChangesAsync();
+
+                return Ok(new
+                {
+                    message = "File restored successfully. New version created.",
+                    currentVersion = newVersionNumber,
+                    history = await GetFileHistoryList(fileName, userFolderPath)
+                });
+            }
+            catch (Exception ex)
             {
-                message = "File restored successfully.",
-                currentVersion = newVersion.Version,
-                history = await GetFileHistoryList(fileName, userFolderPath)
-            });
+                Console.WriteLine($"Error restoring version: {ex.Message}");
+                return StatusCode(500, "Internal server error during version restoration.");
+            }
         }
-
 
 
 
