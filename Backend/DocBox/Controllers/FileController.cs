@@ -18,7 +18,6 @@ using Tesseract;
 using DocumentFormat.OpenXml.Packaging;
 
 using DocumentFormat.OpenXml.Spreadsheet;
-
 using FileSharing = DocBox.Models.FileSharing;
 using System.Collections.Concurrent;
 using Microsoft.AspNetCore.Cors;
@@ -28,7 +27,11 @@ using SixLabors.ImageSharp.Processing;
 using SixLabors.ImageSharp;
 using UglyToad.PdfPig.XObjects;
 using DocumentFormat.OpenXml.InkML;
-
+using DiffPlex.DiffBuilder.Model;
+using DiffPlex.DiffBuilder;
+using DiffPlex;
+using System.Security.Cryptography;
+using System.IO;
 
 
 namespace DocBox.Controllers
@@ -347,11 +350,12 @@ namespace DocBox.Controllers
                 var versionFolder = Path.Combine(userFolderPath, "versions", versionFolderName);
                 Directory.CreateDirectory(versionFolder);
 
-               
-                var versionedFilePath = Path.Combine(versionFolder, "1.bak");
+
+                var originalExtension = Path.GetExtension(sanitizedFileName);
+                var versionedFilePath = Path.Combine(versionFolder, $"1{originalExtension}");
                 System.IO.File.Copy(fullPath, versionedFilePath, true);
 
-              
+
                 var changesZipPath = Path.Combine(versionFolder, "1-changes.zip");
                 using (var zip = ZipFile.Open(changesZipPath, ZipArchiveMode.Create)) { }
 
@@ -864,132 +868,194 @@ namespace DocBox.Controllers
 
 
         #region FileVersion  Endpoint
+
        
-      [HttpGet("history")]
+        [HttpGet("history")]
         public async Task<IActionResult> GetFileHistory([FromQuery] string filePath)
         {
             var user = await GetAuthenticatedUserAsync();
             if (user == null) return Unauthorized("User not found.");
 
-
             var userFolderPath = GetUserFolderPath(user);
-            var relativeFilePath = filePath; // Assuming path is relative
-            var versionFolderName = SanitizeVersionFolderName(relativeFilePath);
+            var versionFolderName = SanitizeVersionFolderName(filePath);
             var versionFolder = Path.Combine(userFolderPath, "versions", versionFolderName);
+            var originalExtension = Path.GetExtension(filePath);
 
             if (!Directory.Exists(versionFolder))
             {
                 return Ok(new { history = new List<object>(), currentVersion = 1 });
             }
 
-            var versions = Directory.GetFiles(versionFolder, "*.bak")
-                .OrderBy(f => f)
-                .Select((file, index) =>
+            // Get version files safely
+            var versionFiles = new List<(string Path, int Version)>();
+            foreach (var file in Directory.GetFiles(versionFolder, $"*{originalExtension}"))
+            {
+                var fileName = Path.GetFileNameWithoutExtension(file);
+                if (int.TryParse(fileName, out int version))
                 {
-                    string changesFile = Path.Combine(versionFolder, $"{index + 1}-changes.zip");
-                    bool hasChanges = System.IO.File.Exists(changesFile);
+                    versionFiles.Add((file, version));
+                }
+                else
+                {
+                    Console.WriteLine($"Skipping invalid version file: {file}");
+                }
+            }
 
-                    return new
-                    {
-                        created = System.IO.File.GetLastWriteTime(file).ToString("yyyy-MM-dd hh:mm tt"),
-                        key = Path.GetFileName(file),
-                        user = new
-                        {
-                            id = user.UserId.ToString(),
-                            name = user.Username
-                        },
-                        version = index + 1,
-                        changesUrl = hasChanges
-                            ? $"{Request.Scheme}://{Request.Host}/api/File/changes?filePath={Uri.EscapeDataString(changesFile)}"
-                            : null
-
-
-                    };
+            var orderedVersions = versionFiles
+                .OrderBy(v => v.Version)
+                .Select(v => new
+                {
+                    created = System.IO.File.GetLastWriteTime(v.Path).ToString("yyyy-MM-dd HH:mm:ss"),
+                    key = Path.GetFileName(v.Path),
+                    user = new { id = user.UserId.ToString(), name = user.Username },
+                    version = v.Version,
+                    changesPath = Path.Combine(versionFolder, $"{v.Version}-changes.zip")
                 })
                 .ToList();
 
-            return Ok(new { history = versions, currentVersion = versions.Count > 0 ? versions.Count : 1 });
+            return Ok(new
+            {
+                history = orderedVersions.Select(v => new
+                {
+                    v.created,
+                    v.key,
+                    v.user,
+                    v.version,
+                    changes = System.IO.File.Exists(v.changesPath)
+                        ? GetChangeSummary(v.changesPath)
+                        : null
+                }),
+                currentVersion = orderedVersions.LastOrDefault()?.version ?? 1
+            });
+        }
+        private object GetVersionChanges(int version, string versionFolder)
+        {
+            var changesPath = Path.Combine(versionFolder, $"{version}-changes.zip");
+            if (!System.IO.File.Exists(changesPath)) return null;
+
+            return new
+            {
+                documentSha256 = ComputeFileHash(changesPath),
+                changesCount = GetZipEntryCount(changesPath)
+            };
         }
 
+        private string ComputeFileHash(string path)
+        {
+            using var sha256 = SHA256.Create();
+            using var stream = System.IO.File.OpenRead(path);
+            return BitConverter.ToString(sha256.ComputeHash(stream)).Replace("-", "").ToLower();
+        }
+
+        private int GetZipEntryCount(string zipPath)
+        {
+            using var zip = ZipFile.OpenRead(zipPath);
+            return zip.Entries.Count;
+        }
+
+        private object GetChangeSummary(string changesPath)
+        {
+            try
+            {
+                if (!System.IO.File.Exists(changesPath)) return null;
+
+                using var zip = ZipFile.OpenRead(changesPath);
+                var entry = zip.GetEntry("diff.txt");
+
+                if (entry == null) return null;
+
+                using var reader = new StreamReader(entry.Open());
+                var diffContent = reader.ReadToEnd();
+
+                return new
+                {
+                    count = diffContent.Split('\n')
+                        .Count(l => l.StartsWith("+") || l.StartsWith("-"))
+                };
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Error getting change summary: {ex}");
+                return null;
+            }
+        }
 
         [HttpGet("history-data")]
         public async Task<IActionResult> GetFileHistoryData([FromQuery] string filePath, [FromQuery] int version)
         {
-            if (string.IsNullOrWhiteSpace(filePath) || version <= 0)
-            {
-                return BadRequest("Invalid file path or version.");
-            }
-
             var user = await GetAuthenticatedUserAsync();
             if (user == null) return Unauthorized("User not authenticated.");
 
             var userFolderPath = GetUserFolderPath(user);
-            var versionFolder = Path.Combine(userFolderPath, "versions", Path.GetFileNameWithoutExtension(filePath));
+            var versionFolderName = SanitizeVersionFolderName(filePath);
+            var versionFolder = Path.Combine(userFolderPath, "versions", versionFolderName);
+            var originalExtension = Path.GetExtension(filePath);
 
-            if (!Directory.Exists(versionFolder))
-            {
-                return NotFound("Version folder does not exist.");
-            }
-
-            // Get numerically ordered versions
-            var versionFiles = Directory.GetFiles(versionFolder, "*.bak")
-                .Select(f => new
-                {
-                    Path = f,
-                    Number = int.Parse(Path.GetFileNameWithoutExtension(f))
+            // Get version files with proper parsing
+            var versionFiles = Directory.GetFiles(versionFolder, $"*{originalExtension}")
+                .Select(f => {
+                    var fileName = Path.GetFileNameWithoutExtension(f);
+                    return int.TryParse(fileName, out int ver) ? new { Path = f, Version = ver } : null;
                 })
-                .OrderBy(v => v.Number)
+                .Where(f => f != null)
+                .OrderBy(f => f.Version)
                 .ToList();
 
-            var currentVersion = versionFiles.FirstOrDefault(v => v.Number == version);
-            if (currentVersion == null) return NotFound("Version not found.");
+            var currentVersion = versionFiles.FirstOrDefault(f => f.Version == version);
+            if (currentVersion == null) return NotFound("Version not found");
 
-            // Build changes URL
-            string changesUrl = null;
-            var changesPath = Path.Combine(versionFolder, $"{version}-changes.zip");
-            if (System.IO.File.Exists(changesPath))
+            // Generate proper OnlyOffice-style key
+            var timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            var documentKey = $"{user.UserId}_{Path.GetFileNameWithoutExtension(filePath)}{version}{originalExtension}{timestamp}";
+
+            // Generate previous version data
+            object previous = null;
+            var prevVersion = versionFiles.LastOrDefault(f => f.Version < version);
+            if (prevVersion != null)
             {
-                changesUrl = $"{Request.Scheme}://{Request.Host}/api/File/changes?filePath=" +
-                            Uri.EscapeDataString(changesPath);
+                var prevTimestamp = DateTimeOffset.UtcNow.AddMinutes(-5).ToUnixTimeMilliseconds();
+                previous = new
+                {
+                    fileType = "docx",
+                    key = $"{user.UserId}_{Path.GetFileNameWithoutExtension(filePath)}{prevVersion.Version}{originalExtension}{prevTimestamp}",
+                    url = $"{Request.Scheme}://{Request.Host}/api/File/previous-version?documentPath={Uri.EscapeDataString(filePath)}&version={prevVersion.Version}"
+                };
             }
 
-            // Previous version data
-            string previousKey = null;
-            string previousUrl = null;
-            var previousVersion = versionFiles.LastOrDefault(v => v.Number < version);
-            if (previousVersion != null)
+            // Generate JWT token
+            var tokenPayload = new Dictionary<string, object>
             {
-                var previousKeyPath = Path.Combine(versionFolder, $"{previousVersion.Number}-key.txt");
-                if (System.IO.File.Exists(previousKeyPath))
-                {
-                    previousKey = await System.IO.File.ReadAllTextAsync(previousKeyPath);
-                }
-                else
-                {
-                    previousKey = previousVersion.Number.ToString(); // Ensure a valid key format
-                }
-                // Generate previous version URL
-
-
-                var token = GenerateDownloadToken(filePath, user.UserId);
-                previousUrl = $"{Request.Scheme}://{Request.Host}/api/File/previous-version" +
-                    $"?documentPath={Uri.EscapeDataString(filePath)}" +
-                    $"&version={previousVersion.Number}" +
-                    $"&token={token}";
-
-            }
+                ["filePath"] = filePath,
+                ["version"] = version,
+                ["userId"] = user.UserId,
+                ["exp"] = DateTimeOffset.UtcNow.AddMinutes(15).ToUnixTimeSeconds()
+            };
+            var token = JwtManager.Encode(tokenPayload);
 
             return Ok(new
             {
-                key = Path.GetFileName(currentVersion.Path),
-                fileType = Path.GetExtension(currentVersion.Path).TrimStart('.'),
-                changesUrl,
-                version = currentVersion.Number,
-                previousKey,
-                previousUrl
+                fileType = "docx",
+                version = currentVersion.Version,
+                key = documentKey,
+                url = $"{Request.Scheme}://{Request.Host}/api/File/files/{Uri.EscapeDataString(filePath)}?version={version}",
+                changesUrl = $"{Request.Scheme}://{Request.Host}/api/File/changes?filePath={Uri.EscapeDataString(filePath)}&version={version}",
+                previous,
+                token
             });
         }
 
+        // In FileController class
+        private string GenerateVersionFileName(int version, string originalExtension)
+        {
+            var timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            return $"{version}{originalExtension}{timestamp}";
+        }
+
+        private string GenerateHistoryKey(string sanitizedPath, int version, string originalExtension)
+        {
+            var timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            return $"{sanitizedPath}{version}{originalExtension}{timestamp}";
+        }
         [HttpGet("previous-version")]
         [AllowAnonymous]
         public async Task<IActionResult> GetPreviousVersion(
@@ -1030,7 +1096,8 @@ namespace DocBox.Controllers
                     "versions",
                     Path.GetFileNameWithoutExtension(documentPath));
 
-                var versionFile = Path.Combine(versionFolder, $"{version}.bak");
+                var originalExtension = Path.GetExtension(documentPath);
+                var versionFile = Path.Combine(versionFolder, $"{version}{originalExtension}");
 
                 if (!System.IO.File.Exists(versionFile))
                     return NotFound($"Version {version} not found for {documentPath}");
@@ -1050,87 +1117,70 @@ namespace DocBox.Controllers
             var user = await GetAuthenticatedUserAsync();
             if (user == null) return Unauthorized("User not found.");
 
-            var fileName = Path.GetFileName(filePath);
-            if (string.IsNullOrEmpty(fileName))
-            {
-                return BadRequest("Invalid file path.");
-            }
-
             var userFolderPath = GetUserFolderPath(user);
-            var relativeFilePath = filePath;
-            var versionFolderName = SanitizeVersionFolderName(relativeFilePath);
+            var fullFilePath = Path.Combine(userFolderPath, filePath);
+            var originalExtension = Path.GetExtension(fullFilePath); // Includes the dot
+            var versionFolderName = SanitizeVersionFolderName(filePath);
             var versionFolder = Path.Combine(userFolderPath, "versions", versionFolderName);
-            var fullFilePath = Path.Combine(userFolderPath, fileName);
 
             if (!Directory.Exists(versionFolder))
             {
                 return NotFound("No version history found.");
             }
 
-            var versionFile = Path.Combine(versionFolder, $"{version}.bak");
+            // Corrected version file path
+            var versionFile = Path.Combine(versionFolder, $"{version}{originalExtension}");
 
             if (!System.IO.File.Exists(versionFile))
             {
-                return NotFound("Requested version not found.");
+                return NotFound($"Requested version {version} not found.");
             }
 
             try
             {
-                // Restore the file to original location
+                // Restore the file
                 System.IO.File.Copy(versionFile, fullFilePath, true);
 
-                // Get current latest version from database
-                int latestVersion = await _context.FileVersions
-                    .Where(v => v.FilePath == fileName)
+                // Get new version number
+                var latestVersion = await _context.FileVersions
+                    .Where(v => v.FilePath == filePath)
                     .MaxAsync(v => (int?)v.Version) ?? 0;
 
-                // Calculate new version number
                 int newVersionNumber = latestVersion + 1;
 
-                // Create new version file in versions folder
-                var newVersionPath = Path.Combine(versionFolder, $"{newVersionNumber}.bak");
-                System.IO.File.Copy(fullFilePath, newVersionPath);
+                // Create new version
+                var newVersionPath = Path.Combine(versionFolder, $"{newVersionNumber}{originalExtension}");
+                System.IO.File.Copy(fullFilePath, newVersionPath, true);
 
-                // Generate and save new document key
-                var newDocumentKey = GenerateDocumentKey(relativeFilePath, user.UserId, newVersionNumber);
-                var keyFilePath = Path.Combine(versionFolder, $"{newVersionNumber}-key.txt");
-                System.IO.File.WriteAllText(keyFilePath, newDocumentKey);
+                // Generate new key
+                var newDocumentKey = GenerateDocumentKey(filePath, user.UserId, newVersionNumber);
+                System.IO.File.WriteAllText(
+                    Path.Combine(versionFolder, $"{newVersionNumber}-key.txt"),
+                    newDocumentKey
+                );
 
-                // Update cache with new key
-                var cacheEntryOptions = new MemoryCacheEntryOptions()
-                    .SetAbsoluteExpiration(TimeSpan.FromMinutes(15));
-                _memoryCache.Set(newDocumentKey, new
+                // Update database
+                _context.FileVersions.Add(new Models.FileVersion
                 {
-                    userId = user.UserId,
-                    filePath = relativeFilePath,
-                    ownerId = user.UserId,
-                    version = newVersionNumber
-                }, cacheEntryOptions);
-
-                // Create database entry for new version
-                var newVersion = new Models.FileVersion
-                {
-                    FilePath = fileName,
+                    FilePath = filePath,
                     Version = newVersionNumber,
                     Created = DateTime.UtcNow,
                     Content = await System.IO.File.ReadAllBytesAsync(fullFilePath),
                     UserId = user.UserId
-                };
+                });
 
-                _context.FileVersions.Add(newVersion);
                 await _context.SaveChangesAsync();
 
                 return Ok(new
                 {
-                    message = "File restored successfully. New version created.",
-                    currentVersion = newVersionNumber,
-                    history = await GetFileHistoryList(fileName, userFolderPath)
+                    message = "Version restored successfully",
+                    currentVersion = newVersionNumber
                 });
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"Error restoring version: {ex.Message}");
-                return StatusCode(500, "Internal server error during version restoration.");
+                Console.WriteLine($"Restoration error: {ex.Message}");
+                return StatusCode(500, "Error restoring version");
             }
         }
 
@@ -1164,35 +1214,63 @@ namespace DocBox.Controllers
         }
 
         [HttpGet("changes")]
-        [AllowAnonymous]
-        public IActionResult GetChangesFile([FromQuery] string filePath)
+        [Authorize] // Ensure the user is authenticated
+        public async Task<IActionResult> GetChangesFile(
+      [FromQuery] string filePath,
+      [FromQuery] int version,
+      [FromQuery] string file = "diff.txt")
         {
-            if (string.IsNullOrWhiteSpace(filePath))
+            try
             {
-                return BadRequest("Invalid file path.");
+                Response.Headers.Append("Access-Control-Allow-Origin", "*");
+                Response.Headers.Append("Access-Control-Expose-Headers", "Content-Disposition");
+
+                if (string.IsNullOrWhiteSpace(filePath) || version <= 0)
+                {
+                    return BadRequest("Invalid file path or version.");
+                }
+
+                var user = await GetAuthenticatedUserAsync();
+                if (user == null)
+                {
+                    return Unauthorized("User not authenticated.");
+                }
+
+                // Get user's folder and construct version path
+                var userFolderPath = GetUserFolderPath(user);
+                var versionFolderName = SanitizeVersionFolderName(filePath);
+                var versionFolder = Path.Combine(userFolderPath, "versions", versionFolderName);
+
+                // Build the path to the changes zip for the specified version
+                var changesZipPath = Path.Combine(versionFolder, $"{version}-changes.zip");
+
+                if (!System.IO.File.Exists(changesZipPath))
+                {
+                    return NotFound("Changes file not found.");
+                }
+
+                using var zip = ZipFile.OpenRead(changesZipPath);
+                var entry = zip.GetEntry(file) ?? zip.GetEntry("diff.txt");
+
+                if (entry == null)
+                {
+                    return NotFound("Diff file not found in the changes archive.");
+                }
+
+                var memory = new MemoryStream();
+                using (var stream = entry.Open())
+                {
+                    await stream.CopyToAsync(memory);
+                }
+                memory.Position = 0;
+
+                return File(memory, "text/plain", file);
             }
-
-           
-            string decodedPath = Uri.UnescapeDataString(filePath);
-            Console.WriteLine($"Decoded changes file path: {decodedPath}");
-
-           
-            if (!System.IO.File.Exists(decodedPath))
+            catch (Exception ex)
             {
-                Console.WriteLine($"Changes file not found at path: {decodedPath}");
-                return NotFound("Changes file not found.");
+                Console.WriteLine($"Error retrieving changes: {ex.Message}");
+                return StatusCode(500, "Internal server error while retrieving changes.");
             }
-
-           
-            var memory = new MemoryStream();
-            using (var stream = new FileStream(decodedPath, FileMode.Open, FileAccess.Read))
-            {
-                stream.CopyTo(memory);
-            }
-            memory.Position = 0;
-            string contentType = "application/zip";
-            string fileName = Path.GetFileName(decodedPath);
-            return File(memory, contentType, fileName);
         }
 
 
@@ -1413,6 +1491,7 @@ namespace DocBox.Controllers
                 var ownerFolderPath = GetUserFolderPath(owner);
                 var fullPath = Path.Combine(ownerFolderPath, filePath);
                 var relativeFilePath = Path.GetRelativePath(ownerFolderPath, fullPath);
+
                 var versionFolderName = SanitizeVersionFolderName(relativeFilePath);
                 var versionFolder = Path.Combine(ownerFolderPath, "versions", versionFolderName);
 
@@ -1426,7 +1505,11 @@ namespace DocBox.Controllers
 
                 int newVersionNumber = latestVersion + 1;
                 Console.WriteLine("newversionnumber" + newVersionNumber);
-                string versionedFilePath = Path.Combine(versionFolder, $"{newVersionNumber}.bak");
+
+                var originalExtension = Path.GetExtension(fullPath);
+                var versionedFileName = $"{newVersionNumber}{originalExtension}";
+                var versionedFilePath = Path.Combine(versionFolder, versionedFileName);
+
 
                 var fileContent = await FetchFileContentAsync(callbackData.Url);
                 await System.IO.File.WriteAllBytesAsync(versionedFilePath, fileContent);
@@ -1439,10 +1522,35 @@ namespace DocBox.Controllers
                     {
                         var changesContent = await FetchFileContentAsync(callbackData.ChangesUrl);
                         await System.IO.File.WriteAllBytesAsync(changesFilePath, changesContent);
+
+                        // Create new zip archive instead of opening existing
+                        using (var zip = ZipFile.Open(changesFilePath, ZipArchiveMode.Update))
+                        {
+                            // Remove existing diff entry if exists
+                            zip.GetEntry("diff.txt")?.Delete();
+
+                            // Add generated diff
+                            var prevVersionPath = Path.Combine(versionFolder, $"{newVersionNumber - 1}.bak");
+                            if (System.IO.File.Exists(prevVersionPath))
+                            {
+                                var diffEntry = zip.CreateEntry("diff.txt");
+                                using (var writer = new StreamWriter(diffEntry.Open()))
+                                {
+                                    var oldContent = await System.IO.File.ReadAllTextAsync(prevVersionPath);
+                                    var newContent = await System.IO.File.ReadAllTextAsync(versionedFilePath);
+                                    writer.Write(GenerateDiffContent(oldContent, newContent));
+                                }
+                            }
+                        }
                     }
                     catch (Exception ex)
                     {
-                        Console.WriteLine($"Error downloading changes.zip: {ex.Message}");
+                        Console.WriteLine($"Error processing changes.zip: {ex.Message}");
+                       
+                        using (var zip = ZipFile.Open(changesFilePath, ZipArchiveMode.Update))
+                        {
+                            zip.CreateEntry("diff.txt").Open().Write(Encoding.UTF8.GetBytes("Diff unavailable"));
+                        }
                     }
                 }
 
@@ -1484,7 +1592,29 @@ namespace DocBox.Controllers
         }
 
 
+        private string GenerateDiffContent(string oldContent, string newContent)
+        {
+            var diffBuilder = new InlineDiffBuilder(new Differ());
+            var diff = diffBuilder.BuildDiffModel(oldContent ?? "", newContent ?? "");
 
+            var sb = new StringBuilder();
+            foreach (var line in diff.Lines)
+            {
+                switch (line.Type)
+                {
+                    case ChangeType.Inserted:
+                        sb.AppendLine("+ " + line.Text);
+                        break;
+                    case ChangeType.Deleted:
+                        sb.AppendLine("- " + line.Text);
+                        break;
+                    default:
+                        sb.AppendLine("  " + line.Text);
+                        break;
+                }
+            }
+            return sb.ToString();
+        }
 
 
 
@@ -1703,7 +1833,8 @@ namespace DocBox.Controllers
                     Directory.CreateDirectory(versionFolder);
 
                     // Save initial version (1.bak)
-                    var versionedFilePath = Path.Combine(versionFolder, "1.bak");
+                    var originalExtension = Path.GetExtension(targetFilePath);
+                    var versionedFilePath = Path.Combine(versionFolder, $"1{originalExtension}");
                     System.IO.File.Copy(targetFilePath, versionedFilePath, true);
 
                     // Create empty changes zip

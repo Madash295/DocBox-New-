@@ -5,6 +5,7 @@ using Microsoft.IdentityModel.Tokens;
 using Microsoft.OpenApi.Models;
 using System.Text;
 using System.Net.Mail;
+using DocBox.Services;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -63,6 +64,9 @@ builder.Services.AddMemoryCache();
 
 
 
+
+
+builder.Services.AddHostedService<BackupService>();
 
 
 
@@ -132,6 +136,7 @@ builder.Services.AddScoped<RegistrationService>(provider =>
 
 var app = builder.Build();
 
+
 if (app.Environment.IsDevelopment())
 {
     app.UseSwagger();
@@ -150,5 +155,11 @@ app.UseAuthentication();
 app.UseAuthorization();
 
 app.MapControllers();
+//var backupService = app.Services.GetService<BackupService>();
+//if (backupService != null)
+//{
+   
+//    backupService.PerformBackup().Wait();
+//}
 
 app.Run();

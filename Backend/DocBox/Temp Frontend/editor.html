@@ -71,12 +71,19 @@
  
   function onRequestHistoryData(event) {
     console.log("🔹 onRequestHistoryData triggered:", event.data);
-   
     
-    fetch(`http://localhost:5235/api/File/history-data?filePath=${encodeURIComponent(relativeFilePath)}&version=${event.data}`, {
+    // Add version validation
+    const requestedVersion = parseInt(event.data);
+    if (isNaN(requestedVersion) || requestedVersion < 1) {
+        console.error("Invalid version requested:", event.data);
+        return;
+    }
+
+    fetch(`http://localhost:5235/api/File/history-data?filePath=${encodeURIComponent(relativeFilePath)}&version=${requestedVersion}`, {
         method: "GET",
         headers: {
             "Authorization": `Bearer ${authToken}`,
+            "Content-Type": "application/json"
         },
     })
     .then(response => {
@@ -88,41 +95,46 @@
     .then(versionData => {
         console.log("🔹 Version Data Received:", versionData);
 
-        // Validate and clean `previousKey`
-        let cleanPreviousKey = versionData.previousKey ? String(versionData.previousKey).trim() : null;
+        // Validate response structure
+        const isValidResponse = versionData.key && versionData.version;
+        if (!isValidResponse) {
+            throw new Error("Invalid version data response structure");
+        }
 
-        // Ensure `changesUrl` is valid before passing it to OnlyOffice
-        let validChangesUrl = versionData.changesUrl && versionData.changesUrl.startsWith("http")
-            ? versionData.changesUrl
-            : null;
+        // Construct secure URL with encoded parameters
+        const changesUrl = versionData.changesUrl ?
+            `${versionData.changesUrl}&file=diff.txt&v=${Date.now()}` :
+            null;
 
         const historyData = {
-            changesUrl: validChangesUrl,
+            changesUrl: changesUrl,
             fileType: documentData.document.fileType,
             key: versionData.key,
-            previous: cleanPreviousKey ? {
+            previous: versionData.previousKey ? {
                 fileType: documentData.document.fileType,
-                key: cleanPreviousKey,
-                url: versionData.previousUrl,
+                key: versionData.previousKey,
+                url: `${versionData.previousUrl}&v=${Date.now()}`
             } : null,
             token: token,
-            url: documentData.document.url,
+            url: `${documentData.document.url}?v=${Date.now()}`,
             version: versionData.version,
         };
 
-        console.log("🚀 Calling setHistoryData with:", JSON.stringify(historyData, null, 2));
-
+        console.log("🚀 Processed History Data:", historyData);
+        
         try {
             docEditor.setHistoryData(historyData);
+            console.log("✅ Successfully set history data");
         } catch (error) {
-            console.error("❌ OnlyOffice setHistoryData Error:", error);
+            console.error("❌ OnlyOffice API Error:", error);
+            showUserAlert("Version history unavailable", "error");
         }
     })
     .catch(error => {
-        console.error("❌ Error fetching or processing history data:", error);
+        console.error("❌ Network Error:", error);
+        showUserAlert("Failed to load version history", "error");
     });
 }
-
 
 
 
