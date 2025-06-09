@@ -17,5 +17,9 @@ public partial class FileVersion
 
     public int UserId { get; set; }
 
+    public virtual ICollection<FileAccessLog> FileAccessLogs { get; set; } = new List<FileAccessLog>();
+
+    public virtual ICollection<FileShareLog> FileShareLogs { get; set; } = new List<FileShareLog>();
+
     public virtual User User { get; set; } = null!;
 }

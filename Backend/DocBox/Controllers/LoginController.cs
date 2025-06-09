@@ -30,7 +30,7 @@ public class LoginController : ControllerBase
     [HttpPost("login")]
     public async Task<IActionResult> Login([FromBody] LoginRequest loginRequest)
     {
-        // Check super admin credentials if configured
+     
         if (!string.IsNullOrEmpty(_superAdminEmail) &&
             !string.IsNullOrEmpty(_superAdminPassword) &&
             loginRequest.Email == _superAdminEmail &&
@@ -44,14 +44,20 @@ public class LoginController : ControllerBase
             });
         }
 
-        // Regular user authentication
+        
         var user = await _context.Users.FirstOrDefaultAsync(u => u.Email == loginRequest.Email);
 
         if (user == null || !VerifyPassword(loginRequest.Password, user.PasswordHash))
         {
             return Unauthorized("Invalid email or password.");
         }
-
+        var userActivity = new UserActivity
+        {
+            UserId = user.UserId,
+            LoginTime = DateTime.UtcNow
+        };
+        _context.UserActivities.Add(userActivity);
+        await _context.SaveChangesAsync();
         return Ok(new
         {
             Token = GenerateJwtToken(user),

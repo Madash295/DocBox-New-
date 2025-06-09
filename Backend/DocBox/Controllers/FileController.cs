@@ -438,7 +438,15 @@ namespace DocBox.Controllers
                 var latestVersion = await _context.FileVersions
             .Where(v => v.FilePath == relativePath)
             .MaxAsync(v => (int?)v.Version) ?? 1;
-             
+                var fileVersion = await _context.FileVersions
+               .Where(v => v.FilePath == relativePath && v.UserId == user.UserId)
+               .OrderByDescending(v => v.Version)
+               .FirstOrDefaultAsync();
+
+                if (fileVersion != null)
+                {
+                    await LogFileAccess(fileVersion.Id, user.UserId, "View");
+                }
                 var documentKey = GenerateDocumentKey(relativePath, user.UserId, latestVersion);
 
 
@@ -577,8 +585,18 @@ namespace DocBox.Controllers
             .Where(v => v.FilePath == relativePath)
             .MaxAsync(v => (int?)v.Version) ?? 1;
               
-                var documentKey = GenerateDocumentKey(relativePath, user.UserId, latestVersion);
 
+
+                var documentKey = GenerateDocumentKey(relativePath, user.UserId, latestVersion);
+                var fileVersion = await _context.FileVersions
+            .Where(v => v.FilePath == relativePath && v.UserId == user.UserId)
+            .OrderByDescending(v => v.Version)
+            .FirstOrDefaultAsync();
+
+                if (fileVersion != null)
+                {
+                    await LogFileAccess(fileVersion.Id, user.UserId, "Edit");
+                }
 
 
                 var cacheEntryOptions = new MemoryCacheEntryOptions()
@@ -756,6 +774,22 @@ namespace DocBox.Controllers
                 var relativePath = Path.GetRelativePath(ownerFolderPath, fullPath);
                 // Generate version-specific key
                 var documentKey = GenerateDocumentKey(relativePath, fileAccess.OwnerUserId, latestVersion);
+
+                var fileVersion = await _context.FileVersions
+           .Where(v => v.FilePath == fileAccess.FilePath && v.UserId == fileAccess.OwnerUserId)
+           .OrderByDescending(v => v.Version)
+           .FirstOrDefaultAsync();
+
+                string logAccessType = accessControl?.AccessType?.AccessName switch
+                {
+                    "Editor" => "Edit",
+                    _ => "View"
+                };
+                await LogFileAccess(fileVersion.Id, currentUser.UserId, logAccessType);
+                if (fileVersion != null)
+                {
+                    await LogFileAccess(fileVersion.Id, currentUser.UserId, "OpenShared");
+                }
 
                 // Store in cache with expiration
                 _memoryCache.Set(documentKey, new
@@ -1403,6 +1437,15 @@ namespace DocBox.Controllers
 
             try
             {
+                var fileVersion = await _context.FileVersions
+           .Where(v => v.FilePath == Path.GetRelativePath(userFolderPath, filePath))
+           .OrderByDescending(v => v.Version)
+           .FirstOrDefaultAsync();
+
+                if (fileVersion != null)
+                {
+                    await LogFileAccess(fileVersion.Id, user.UserId, "Download");
+                }
                 var memory = new MemoryStream();
                 using (var stream = new FileStream(filePath, FileMode.Open))
                 {
@@ -1442,6 +1485,7 @@ namespace DocBox.Controllers
                 {
                     Console.WriteLine("Document saved.");
                     await ProcessSaveCallback(callbackData);
+
                 }
                 else if (callbackData.Status == 1)
                 {
@@ -3057,7 +3101,49 @@ namespace DocBox.Controllers
         #endregion
 
 
+        #region Logging Methods
+        private async Task LogFileAccess(int fileVersionId, int userId, string accessType)
+        {
+            try
+            {
+                var logEntry = new FileAccessLog
+                {
+                    FileVersionId = fileVersionId,
+                    UserId = userId,
+                    AccessType = accessType,
+                    AccessTime = DateTime.UtcNow
+                };
 
+                _context.FileAccessLogs.Add(logEntry);
+                await _context.SaveChangesAsync();
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Error logging file access: {ex.Message}");
+            }
+        }
+
+        private async Task LogFileShare(int fileVersionId, int ownerId, int sharedWithId)
+        {
+            try
+            {
+                var logEntry = new FileShareLog
+                {
+                    FileVersionId = fileVersionId,
+                    OwnerUserId = ownerId,
+                    SharedWithUserId = sharedWithId,
+                    ShareTime = DateTime.UtcNow
+                };
+
+                _context.FileShareLogs.Add(logEntry);
+                await _context.SaveChangesAsync();
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Error logging file share: {ex.Message}");
+            }
+        }
+        #endregion
 
 
 
@@ -3091,45 +3177,53 @@ namespace DocBox.Controllers
                     errors.Add($"File not found: {filePath}");
                     continue;
                 }
+                var fileVersion = await _context.FileVersions
+           .Where(v => v.FilePath == filePath && v.UserId == currentUser.UserId)
+           .OrderByDescending(v => v.Version)
+           .FirstOrDefaultAsync();
 
-                foreach (var sharedWithUserId in request.SharedWithUsers)
+                if (fileVersion != null)
                 {
-                    var sharedWithUser = await _context.Users
-                        .Include(u => u.Company)
-                        .FirstOrDefaultAsync(u => u.UserId == sharedWithUserId);
-
-                    if (sharedWithUser == null)
+                    foreach (var sharedWithUserId in request.SharedWithUsers)
                     {
-                        errors.Add($"User {sharedWithUserId} not found");
-                        continue;
+                        await LogFileShare(fileVersion.Id, currentUser.UserId, sharedWithUserId);
+                        var sharedWithUser = await _context.Users
+                            .Include(u => u.Company)
+                            .FirstOrDefaultAsync(u => u.UserId == sharedWithUserId);
+
+                        if (sharedWithUser == null)
+                        {
+                            errors.Add($"User {sharedWithUserId} not found");
+                            continue;
+                        }
+
+                        if (currentUser.Company.CompanyId != sharedWithUser.Company.CompanyId)
+                        {
+                            errors.Add($"Cannot share with user {sharedWithUserId} (different company)");
+                            continue;
+                        }
+
+                        if (await _context.FileSharings.AnyAsync(fs =>
+                            fs.FilePath == filePath &&
+                            fs.OwnerUserId == currentUser.UserId &&
+                            fs.SharedWithUserId == sharedWithUserId))
+                        {
+                            errors.Add($"Already shared with user {sharedWithUserId}");
+                            continue;
+                        }
+
+                        var fileSharing = new FileSharing
+                        {
+                            FilePath = filePath,
+                            OwnerUserId = currentUser.UserId,
+                            SharedWithUserId = sharedWithUserId,
+                            CreatedAt = DateTime.UtcNow,
+                            ExpirationTime = (accessType.RequiresTimeRestriction ?? false) ? request.ExpirationTime : null
+
+                        };
+
+                        newSharings.Add(fileSharing);
                     }
-
-                    if (currentUser.Company.CompanyId != sharedWithUser.Company.CompanyId)
-                    {
-                        errors.Add($"Cannot share with user {sharedWithUserId} (different company)");
-                        continue;
-                    }
-
-                    if (await _context.FileSharings.AnyAsync(fs =>
-                        fs.FilePath == filePath &&
-                        fs.OwnerUserId == currentUser.UserId &&
-                        fs.SharedWithUserId == sharedWithUserId))
-                    {
-                        errors.Add($"Already shared with user {sharedWithUserId}");
-                        continue;
-                    }
-
-                    var fileSharing = new FileSharing
-                    {
-                        FilePath = filePath,
-                        OwnerUserId = currentUser.UserId,
-                        SharedWithUserId = sharedWithUserId,
-                        CreatedAt = DateTime.UtcNow,
-                        ExpirationTime = (accessType.RequiresTimeRestriction ?? false) ? request.ExpirationTime : null
-
-                    };
-
-                    newSharings.Add(fileSharing);
                 }
             }
 

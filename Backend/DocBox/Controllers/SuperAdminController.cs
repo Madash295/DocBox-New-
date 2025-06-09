@@ -1,0 +1,128 @@
+﻿using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
+using System.IO;
+using System.Threading.Tasks;
+using System.Linq;
+using DocBox.Models;
+using Microsoft.AspNetCore.Authorization;
+
+namespace DocBox.Controllers
+{
+    [Route("api/[controller]")]
+    [ApiController]
+    [Authorize(Roles = "SuperAdmin")]
+    public class SuperAdminController : ControllerBase
+    {
+        private readonly DocboxContext _context;
+
+        public SuperAdminController(DocboxContext context)
+        {
+            _context = context;
+        }
+        [HttpGet("company-stats")]
+        public async Task<IActionResult> GetCompanyStats()
+        {
+            var companies = await _context.Companies
+                .Include(c => c.Users)
+                .ToListAsync();
+
+            var result = new List<object>();
+
+            foreach (var company in companies)
+            {
+                // Calculate storage used by summing all files in the company's repository
+                long storageBytes = 0;
+                if (!string.IsNullOrEmpty(company.CompanyRepository))
+                {
+                    var repoPath = Path.Combine(Directory.GetCurrentDirectory(), "wwwroot", company.CompanyRepository);
+                    if (Directory.Exists(repoPath))
+                    {
+                        var files = Directory.GetFiles(repoPath, "*", SearchOption.AllDirectories);
+                        foreach (var file in files)
+                        {
+                            var info = new FileInfo(file);
+                            storageBytes += info.Length;
+                        }
+                    }
+                }
+
+                result.Add(new
+                {
+                    CompanyId = company.CompanyId,
+                    CompanyName = company.CompanyName,
+                    UserCount = company.Users.Count,
+                    StorageUsedMB = Math.Round(storageBytes / (1024.0 * 1024.0), 2),
+                    CreatedAt = company.CreatedAt?.ToString("yyyy-MM-dd HH:mm") ?? "N/A"
+                });
+            }
+
+            return Ok(result);
+        }
+        [HttpDelete("remove-company/{companyId}")]
+        public async Task<IActionResult> RemoveCompany(int companyId)
+        {
+            var company = await _context.Companies
+                .Include(c => c.Users)
+                .FirstOrDefaultAsync(c => c.CompanyId == companyId);
+
+            if (company == null)
+                return NotFound("Company not found.");
+
+            // Remove users (and related data if needed)
+            if (company.Users.Any())
+            {
+                _context.Users.RemoveRange(company.Users);
+            }
+
+            // Remove company
+            _context.Companies.Remove(company);
+            await _context.SaveChangesAsync();
+
+            // Remove repository folder
+            if (!string.IsNullOrEmpty(company.CompanyRepository))
+            {
+                var repoPath = Path.Combine(Directory.GetCurrentDirectory(), "wwwroot", company.CompanyRepository);
+                if (Directory.Exists(repoPath))
+                {
+                    Directory.Delete(repoPath, true);
+                }
+            }
+
+            return Ok(new { message = "Company and repository removed successfully." });
+        }
+        public IActionResult GetBackupInfo()
+        {
+            var backupRoot = @"D:\Backups\DocBox"; // Should match BackupService
+            if (!Directory.Exists(backupRoot))
+                return Ok(new List<object>());
+
+            var backupDirs = new DirectoryInfo(backupRoot).GetDirectories();
+            var result = backupDirs
+                .OrderByDescending(d => d.CreationTime)
+                .Select(dir => new
+                {
+                    Name = dir.Name,
+                    CreatedAt = dir.CreationTime,
+                    SizeMB = Math.Round(GetDirectorySize(dir) / (1024.0 * 1024.0), 2),
+                    HasDatabase = Directory.Exists(Path.Combine(dir.FullName, "Database")),
+                    HasFiles = Directory.Exists(Path.Combine(dir.FullName, "Files")),
+                    HasConfig = Directory.Exists(Path.Combine(dir.FullName, "Config"))
+                })
+                .ToList();
+
+            return Ok(result);
+        }
+
+       
+        private long GetDirectorySize(DirectoryInfo dir)
+        {
+            long size = 0;
+            foreach (var file in dir.GetFiles("*", SearchOption.AllDirectories))
+            {
+                size += file.Length;
+            }
+            return size;
+        }
+    }
+
+}

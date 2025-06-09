@@ -21,9 +21,17 @@ public partial class User
 
     public virtual Company? Company { get; set; }
 
+    public virtual ICollection<FileAccessLog> FileAccessLogs { get; set; } = new List<FileAccessLog>();
+
+    public virtual ICollection<FileShareLog> FileShareLogOwnerUsers { get; set; } = new List<FileShareLog>();
+
+    public virtual ICollection<FileShareLog> FileShareLogSharedWithUsers { get; set; } = new List<FileShareLog>();
+
     public virtual ICollection<FileSharing> FileSharingOwnerUsers { get; set; } = new List<FileSharing>();
 
     public virtual ICollection<FileSharing> FileSharingSharedWithUsers { get; set; } = new List<FileSharing>();
 
     public virtual ICollection<FileVersion> FileVersions { get; set; } = new List<FileVersion>();
+
+    public virtual ICollection<UserActivity> UserActivities { get; set; } = new List<UserActivity>();
 }

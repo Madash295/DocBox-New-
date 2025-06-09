@@ -232,4 +232,194 @@ public class AdminController : ControllerBase
             throw new Exception("Failed to send user credentials email.");
         }
     }
+
+    // Add these models to your AdminController
+    public class DashboardStats
+    {
+        public int ActiveUsers { get; set; }
+        public int InactiveUsers { get; set; }
+        public List<UserLoginInfo> UserLoginTimes { get; set; }
+        public List<FileUploadStat> FileUploadStats { get; set; }
+        public List<FileActivity> MostActiveFiles { get; set; }
+        public List<UserActivityStat> TopSenders { get; set; }
+        public List<UserActivityStat> TopReceivers { get; set; }
+    }
+
+    public class UserLoginInfo
+    {
+        public int UserId { get; set; }
+        public string Email { get; set; }
+        public DateTime? LastLogin { get; set; }
+        public string LastLoginRelative => LastLogin.HasValue
+            ? FormatRelativeTime(LastLogin.Value)
+            : "Never";
+    }
+
+    public class FileUploadStat
+    {
+        public int UserId { get; set; }
+        public string Email { get; set; }
+        public int FileCount { get; set; }
+        public long TotalSize { get; set; }
+        public string FormattedSize => FormatSize(TotalSize);
+    }
+
+    public class FileActivity
+    {
+        public string FileName { get; set; }
+        public int DownloadCount { get; set; }
+        public int ShareCount { get; set; }
+    }
+
+    public class UserActivityStat
+    {
+        public int UserId { get; set; }
+        public string Email { get; set; }
+        public int ActivityCount { get; set; }
+    }
+
+    // Add this endpoint to AdminController
+    [HttpGet("dashboard-stats")]
+    public async Task<IActionResult> GetDashboardStats()
+    {
+        try
+        {
+            var adminUser = await _context.Users
+                .FirstOrDefaultAsync(u => u.UserId == int.Parse(User.FindFirstValue(ClaimTypes.NameIdentifier)));
+
+            if (adminUser == null || adminUser.Role != "Admin")
+            {
+                return Unauthorized("You are not authorized.");
+            }
+
+            var companyId = adminUser.CompanyId;
+            var company = await _context.Companies.FindAsync(companyId);
+            var stats = new DashboardStats();
+
+            // 1. Active/Inactive users (last 30 days)
+            var activeThreshold = DateTime.UtcNow.AddDays(-30);
+            var users = await _context.Users
+                .Where(u => u.CompanyId == companyId)
+                .ToListAsync();
+
+            stats.ActiveUsers = users.Count(u =>
+                u.UserActivities.Any(a => a.LoginTime > activeThreshold));
+
+            stats.InactiveUsers = users.Count - stats.ActiveUsers;
+
+            // 2. Last login times
+            stats.UserLoginTimes = await _context.Users
+                .Where(u => u.CompanyId == companyId)
+                .Select(u => new UserLoginInfo
+                {
+                    UserId = u.UserId,
+                    Email = u.Email,
+                    LastLogin = u.UserActivities.Max(a => (DateTime?)a.LoginTime)
+                })
+                .OrderByDescending(u => u.LastLogin)
+                .ToListAsync();
+
+            // 3. File upload stats (from directories)
+            var companyPath = Path.Combine(Directory.GetCurrentDirectory(), "wwwroot", company.CompanyName);
+            stats.FileUploadStats = new List<FileUploadStat>();
+
+            foreach (var user in users)
+            {
+                var userPath = Path.Combine(companyPath, user.Email);
+                var fileCount = 0;
+                var totalSize = 0L;
+
+                if (Directory.Exists(userPath))
+                {
+                    var files = Directory.GetFiles(userPath, "*", SearchOption.AllDirectories);
+                    fileCount = files.Length;
+                    totalSize = files.Sum(f => new FileInfo(f).Length);
+                }
+
+                stats.FileUploadStats.Add(new FileUploadStat
+                {
+                    UserId = user.UserId,
+                    Email = user.Email,
+                    FileCount = fileCount,
+                    TotalSize = totalSize
+                });
+            }
+
+            // 4. Most active files (using new FileAccessLogs table)
+            stats.MostActiveFiles = await _context.FileVersions
+                .Where(f => f.User.CompanyId == companyId)
+                .Select(f => new FileActivity
+                {
+                    FileName = Path.GetFileName(f.FilePath),
+                    DownloadCount = _context.FileAccessLogs
+                        .Count(a => a.FileVersionId == f.Id && a.AccessType == "Download"),
+                    ShareCount = _context.FileShareLogs
+                        .Count(s => s.FileVersionId == f.Id)
+                })
+                .OrderByDescending(f => f.DownloadCount + f.ShareCount)
+                .Take(10)
+                .ToListAsync();
+
+            stats.TopSenders = await _context.FileShareLogs
+           .Include(fs => fs.OwnerUser) // Add this line
+           .Where(fs => fs.OwnerUser.CompanyId == companyId)
+           .GroupBy(fs => fs.OwnerUserId)
+           .Select(g => new UserActivityStat
+           {
+               UserId = g.Key,
+               Email = g.First().OwnerUser.Email, // Now accessible
+               ActivityCount = g.Count()
+           })
+           .OrderByDescending(u => u.ActivityCount)
+           .Take(5)
+           .ToListAsync();
+
+            // 6. Top receivers (using new FileShareLogs table) - FIXED
+            stats.TopReceivers = await _context.FileShareLogs
+                .Include(fs => fs.SharedWithUser) // Add this line
+                .Where(fs => fs.SharedWithUser.CompanyId == companyId)
+                .GroupBy(fs => fs.SharedWithUserId)
+                .Select(g => new UserActivityStat
+                {
+                    UserId = g.Key,
+                    Email = g.First().SharedWithUser.Email, // Now accessible
+                    ActivityCount = g.Count()
+                })
+                .OrderByDescending(u => u.ActivityCount)
+                .Take(5)
+                .ToListAsync();
+
+            return Ok(stats);
+           
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Error fetching dashboard stats: {ex.Message}");
+            return StatusCode(500, "An error occurred while fetching dashboard statistics.");
+        }
+    }
+
+    // Helper methods for formatting
+    private static string FormatRelativeTime(DateTime date)
+    {
+        var span = DateTime.UtcNow - date;
+        if (span.Days > 30) return $"{(int)(span.Days / 30)} months ago";
+        if (span.Days > 0) return $"{span.Days} days ago";
+        if (span.Hours > 0) return $"{span.Hours} hours ago";
+        if (span.Minutes > 0) return $"{span.Minutes} minutes ago";
+        return "Just now";
+    }
+
+    private static string FormatSize(long bytes)
+    {
+        string[] sizes = { "B", "KB", "MB", "GB" };
+        var order = 0;
+        double len = bytes;
+        while (len >= 1024 && order < sizes.Length - 1)
+        {
+            order++;
+            len /= 1024;
+        }
+        return $"{len:0.##} {sizes[order]}";
+    }
 }

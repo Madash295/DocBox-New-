@@ -21,6 +21,10 @@ public partial class DocboxContext : DbContext
 
     public virtual DbSet<FileAccessControl> FileAccessControls { get; set; }
 
+    public virtual DbSet<FileAccessLog> FileAccessLogs { get; set; }
+
+    public virtual DbSet<FileShareLog> FileShareLogs { get; set; }
+
     public virtual DbSet<FileSharing> FileSharings { get; set; }
 
     public virtual DbSet<FileVersion> FileVersions { get; set; }
@@ -31,8 +35,9 @@ public partial class DocboxContext : DbContext
 
     public virtual DbSet<User> Users { get; set; }
 
-   
+    public virtual DbSet<UserActivity> UserActivities { get; set; }
 
+   
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         modelBuilder.Entity<AccessType>(entity =>
@@ -85,6 +90,64 @@ public partial class DocboxContext : DbContext
                 .HasForeignKey(d => d.FileSharingId)
                 .OnDelete(DeleteBehavior.ClientSetNull)
                 .HasConstraintName("FK__FileAcces__FileS__2CF2ADDF");
+        });
+
+        modelBuilder.Entity<FileAccessLog>(entity =>
+        {
+            entity.HasKey(e => e.FileAccessLogId).HasName("PK__FileAcce__C7EA9BF39F7CE210");
+
+            entity.ToTable("FileAccessLog");
+
+            entity.HasIndex(e => e.AccessTime, "IX_FileAccessLog_AccessTime");
+
+            entity.HasIndex(e => e.FileVersionId, "IX_FileAccessLog_FileVersionId");
+
+            entity.HasIndex(e => e.UserId, "IX_FileAccessLog_UserId");
+
+            entity.Property(e => e.AccessTime)
+                .HasDefaultValueSql("(getdate())")
+                .HasColumnType("datetime");
+            entity.Property(e => e.AccessType).HasMaxLength(50);
+
+            entity.HasOne(d => d.FileVersion).WithMany(p => p.FileAccessLogs)
+                .HasForeignKey(d => d.FileVersionId)
+                .HasConstraintName("FK_FileAccessLog_FileVersion");
+
+            entity.HasOne(d => d.User).WithMany(p => p.FileAccessLogs)
+                .HasForeignKey(d => d.UserId)
+                .HasConstraintName("FK_FileAccessLog_User");
+        });
+
+        modelBuilder.Entity<FileShareLog>(entity =>
+        {
+            entity.HasKey(e => e.FileShareLogId).HasName("PK__FileShar__182E8D7EECA7DE80");
+
+            entity.ToTable("FileShareLog");
+
+            entity.HasIndex(e => e.FileVersionId, "IX_FileShareLog_FileVersionId");
+
+            entity.HasIndex(e => e.OwnerUserId, "IX_FileShareLog_OwnerUserId");
+
+            entity.HasIndex(e => e.ShareTime, "IX_FileShareLog_ShareTime");
+
+            entity.HasIndex(e => e.SharedWithUserId, "IX_FileShareLog_SharedWithUserId");
+
+            entity.Property(e => e.ShareTime)
+                .HasDefaultValueSql("(getdate())")
+                .HasColumnType("datetime");
+
+            entity.HasOne(d => d.FileVersion).WithMany(p => p.FileShareLogs)
+                .HasForeignKey(d => d.FileVersionId)
+                .HasConstraintName("FK_FileShareLog_FileVersion");
+
+            entity.HasOne(d => d.OwnerUser).WithMany(p => p.FileShareLogOwnerUsers)
+                .HasForeignKey(d => d.OwnerUserId)
+                .HasConstraintName("FK_FileShareLog_OwnerUser");
+
+            entity.HasOne(d => d.SharedWithUser).WithMany(p => p.FileShareLogSharedWithUsers)
+                .HasForeignKey(d => d.SharedWithUserId)
+                .OnDelete(DeleteBehavior.ClientSetNull)
+                .HasConstraintName("FK_FileShareLog_SharedWithUser");
         });
 
         modelBuilder.Entity<FileSharing>(entity =>
@@ -171,6 +234,20 @@ public partial class DocboxContext : DbContext
             entity.HasOne(d => d.Company).WithMany(p => p.Users)
                 .HasForeignKey(d => d.CompanyId)
                 .HasConstraintName("FK__Users__CompanyID__4CA06362");
+        });
+
+        modelBuilder.Entity<UserActivity>(entity =>
+        {
+            entity.HasKey(e => e.UserActivityId).HasName("PK__UserActi__82560483F224C035");
+
+            entity.ToTable("UserActivity");
+
+            entity.Property(e => e.LoginTime).HasColumnType("datetime");
+
+            entity.HasOne(d => d.User).WithMany(p => p.UserActivities)
+                .HasForeignKey(d => d.UserId)
+                .OnDelete(DeleteBehavior.ClientSetNull)
+                .HasConstraintName("FK_UserActivity_User");
         });
 
         OnModelCreatingPartial(modelBuilder);
