@@ -14,11 +14,11 @@ namespace DocBox.Controllers
     public class SuperAdminController : ControllerBase
     {
         private readonly DocboxContext _context;
-
         public SuperAdminController(DocboxContext context)
         {
             _context = context;
         }
+
         [HttpGet("company-stats")]
         public async Task<IActionResult> GetCompanyStats()
         {
@@ -58,6 +58,7 @@ namespace DocBox.Controllers
 
             return Ok(result);
         }
+
         [HttpDelete("remove-company/{companyId}")]
         public async Task<IActionResult> RemoveCompany(int companyId)
         {
@@ -90,6 +91,8 @@ namespace DocBox.Controllers
 
             return Ok(new { message = "Company and repository removed successfully." });
         }
+
+        [HttpGet("backup-info")]
         public IActionResult GetBackupInfo()
         {
             var backupRoot = @"D:\Backups\DocBox"; // Should match BackupService
@@ -113,7 +116,6 @@ namespace DocBox.Controllers
             return Ok(result);
         }
 
-       
         private long GetDirectorySize(DirectoryInfo dir)
         {
             long size = 0;
@@ -124,5 +126,4 @@ namespace DocBox.Controllers
             return size;
         }
     }
-
 }
