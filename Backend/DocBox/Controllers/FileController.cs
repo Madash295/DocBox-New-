@@ -2836,7 +2836,40 @@ namespace DocBox.Controllers
             }
         }
 
-        private string GetPartialMatchPreview(string content, string queryLower, List<int> matches, int previewLength = 100)
+        [HttpGet("list-trashed-files")]
+        public async Task<IActionResult> ListTrashedFiles([FromQuery] string path)
+        {
+            var user = await GetAuthenticatedUserAsync();
+            if (user == null)
+                return Unauthorized();
+
+            var userFolderPath = GetUserFolderPath(user);
+            var trashFolderPath = Path.Combine(userFolderPath, "Trash", path ?? string.Empty);
+
+            if (!Directory.Exists(trashFolderPath))
+                return Ok(new List<object>());
+
+            var trashedFiles = new List<object>();
+            var files = Directory.GetFiles(trashFolderPath, "*", SearchOption.AllDirectories);
+
+            foreach (var file in files)
+            {
+                var fileInfo = new FileInfo(file);
+                trashedFiles.Add(new
+                {
+                    Name = fileInfo.Name,
+                    RelativePath = Path.GetRelativePath(userFolderPath, fileInfo.FullName),
+                    Size = GetHumanReadableFileSize(fileInfo.Length),
+                    LastModified = GetFormattedLastModified(fileInfo.LastWriteTime),
+                    FileType = GetFileType(fileInfo.Extension)
+                });
+            }
+
+            return Ok(trashedFiles);
+        }
+
+
+        private string GetPartialMatchPreview(string content, string queryLower, List<int> matches, int previewLength = 20)
         {
             try
             {
