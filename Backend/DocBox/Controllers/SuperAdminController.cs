@@ -131,6 +131,36 @@ namespace DocBox.Controllers
 
 
 
+
+
+
+
+
+
+
+
+
+
+        [HttpGet("users-joined")]
+        public async Task<IActionResult> GetUsersJoined([FromQuery] DateTime from, [FromQuery] DateTime to)
+        {
+            var users = await _context.Users
+                .Include(u => u.Company)
+                .Where(u => u.CreatedAt >= from && u.CreatedAt <= to)
+                .Select(u => new
+                {
+                    UserId = u.UserId,
+                    UserName = u.Username,
+                    Email = u.Email,
+                    CompanyId = u.CompanyId,
+                    CompanyName = u.Company.CompanyName,
+                    JoinedAt = u.CreatedAt
+                })
+                .ToListAsync();
+
+            return Ok(users);
+        }
+
         [HttpPost("restore-backup")]
         public async Task<IActionResult> RestoreBackup([FromBody] string backupFolderName)
         {

@@ -192,10 +192,8 @@ public class AdminController : ControllerBase
 
     private string GetUserFolderPath(User user)
     {
-        if (user.Company == null || string.IsNullOrEmpty(user.Email))
-        {
+        if (user.Company == null || string.IsNullOrWhiteSpace(user.Email))
             throw new ArgumentException("User's company or email is missing.");
-        }
 
         return Path.Combine(Directory.GetCurrentDirectory(), "wwwroot", user.Company.CompanyName, user.Email);
     }
@@ -278,8 +276,17 @@ public class AdminController : ControllerBase
 
                 if (Directory.Exists(userPath))
                 {
-                    var files = Directory.GetFiles(userPath, "*", SearchOption.AllDirectories);
-                    fileCount = files.Length;
+                    var files = Directory.GetFiles(userPath, "*", SearchOption.AllDirectories)
+                        .Where(f =>
+                        {
+                            var relativePath = Path.GetRelativePath(userPath, f);
+                           
+                            return !relativePath.StartsWith("versions" + Path.DirectorySeparatorChar) &&
+                                   !relativePath.StartsWith("trashed" + Path.DirectorySeparatorChar);
+                        })
+                        .ToList();
+
+                    fileCount = files.Count;
                     totalSize = files.Sum(f => new FileInfo(f).Length);
                 }
 
@@ -369,6 +376,60 @@ public class AdminController : ControllerBase
         }
         return $"{len:0.##} {sizes[order]}";
     }
+
+    [HttpGet("user-file-type-counts")]
+    public async Task<IActionResult> GetUserFileTypeCounts([FromQuery] int userId)
+    {
+        var user = await _context.Users
+            .Include(u => u.Company)
+            .FirstOrDefaultAsync(u => u.UserId == userId);
+
+        if (user == null)
+            return NotFound("User not found.");
+
+        if (user.Company == null || string.IsNullOrWhiteSpace(user.Email))
+            return BadRequest("User's company or email is missing.");
+
+        var userFolder = GetUserFolderPath(user);
+        if (!Directory.Exists(userFolder))
+            return Ok(new { Documents = 0, Excel = 0, PowerPoint = 0 });
+
+        var docExtensions = new[] { ".doc", ".docx", ".pdf", ".txt" };
+        var excelExtensions = new[] { ".xls", ".xlsx" };
+        var pptExtensions = new[] { ".ppt", ".pptx" };
+
+        var files = Directory.GetFiles(userFolder, "*", SearchOption.AllDirectories)
+            .Where(f =>
+            {
+                var rel = Path.GetRelativePath(userFolder, f);
+                return !rel.StartsWith("versions" + Path.DirectorySeparatorChar) &&
+                       !rel.StartsWith("trashed" + Path.DirectorySeparatorChar);
+            })
+            .ToList();
+
+        int totalFiles = files.Count;
+        if (totalFiles == 0)
+            return Ok(new { Documents = 0, Excel = 0, PowerPoint = 0 });
+
+        int docCount = files.Count(f => docExtensions.Contains(Path.GetExtension(f), StringComparer.OrdinalIgnoreCase));
+        int excelCount = files.Count(f => excelExtensions.Contains(Path.GetExtension(f), StringComparer.OrdinalIgnoreCase));
+        int pptCount = files.Count(f => pptExtensions.Contains(Path.GetExtension(f), StringComparer.OrdinalIgnoreCase));
+
+        double docPercent = (double)docCount / totalFiles * 100;
+        double excelPercent = (double)excelCount / totalFiles * 100;
+        double pptPercent = (double)pptCount / totalFiles * 100;
+
+        return Ok(new
+        {
+            Documents = Math.Round(docPercent, 2),
+            Excel = Math.Round(excelPercent, 2),
+            PowerPoint = Math.Round(pptPercent, 2)
+        });
+    }
+
+
+    
+
     #region models
     public class DashboardStats
     {
