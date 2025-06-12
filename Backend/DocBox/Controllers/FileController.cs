@@ -2836,37 +2836,6 @@ namespace DocBox.Controllers
             }
         }
 
-        [HttpGet("list-trashed-files")]
-        public async Task<IActionResult> ListTrashedFiles([FromQuery] string path)
-        {
-            var user = await GetAuthenticatedUserAsync();
-            if (user == null)
-                return Unauthorized();
-
-            var userFolderPath = GetUserFolderPath(user);
-            var trashFolderPath = Path.Combine(userFolderPath, "trashed", path ?? string.Empty);
-
-            if (!Directory.Exists(trashFolderPath))
-                return Ok(new List<object>());
-
-            var trashedFiles = new List<object>();
-            var files = Directory.GetFiles(trashFolderPath, "*", SearchOption.AllDirectories);
-
-            foreach (var file in files)
-            {
-                var fileInfo = new FileInfo(file);
-                trashedFiles.Add(new
-                {
-                    Name = fileInfo.Name,
-                    RelativePath = Path.GetRelativePath(userFolderPath, fileInfo.FullName),
-                    Size = GetHumanReadableFileSize(fileInfo.Length),
-                    LastModified = GetFormattedLastModified(fileInfo.LastWriteTime),
-                    FileType = GetFileType(fileInfo.Extension)
-                });
-            }
-
-            return Ok(trashedFiles);
-        }
 
 
         private string GetPartialMatchPreview(string content, string queryLower, List<int> matches, int previewLength = 20)
@@ -3344,7 +3313,49 @@ namespace DocBox.Controllers
             return Ok(result);
         }
 
+        [HttpGet("trashed-files")]
+        public async Task<IActionResult> GetTrashedFiles()
+        {
+            try
+            {
+                var user = await GetAuthenticatedUserAsync();
+                if (user == null)
+                {
+                    return Unauthorized("User not authenticated.");
+                }
 
+                // Query trashed files for the current user
+                var trashedFiles = await _context.TrashedFiles
+                    .Where(tf => tf.UserId == user.UserId.ToString())
+                    .ToListAsync();
+
+                var userFolderPath = GetUserFolderPath(user);
+                var trashFolder = Path.Combine(userFolderPath, "trashed");
+
+                var response = trashedFiles.Select(tf =>
+                {
+                    var fileName = Path.GetFileName(tf.FilePath);
+                    var trashedFilePath = Path.Combine(trashFolder, fileName);
+                    var exists = System.IO.File.Exists(trashedFilePath);
+
+                    return new
+                    {
+                        TrashedFileId = tf.Id,
+                        OriginalPath = tf.FilePath,
+                        FileName = fileName,
+                        DeletedAt = tf.DeletedAt.ToString("dd-MM-yyyy HH:mm"),
+                        FileExists = exists
+                    };
+                });
+
+                return Ok(response);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Error retrieving trashed files: {ex.Message}");
+                return StatusCode(500, "Internal server error while retrieving trashed files.");
+            }
+        }
 
         [HttpGet("received-shared-files")]
         public async Task<IActionResult> GetReceivedSharedFiles()

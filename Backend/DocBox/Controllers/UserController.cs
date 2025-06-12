@@ -61,16 +61,17 @@ namespace DocBox.Controllers
             var fileNameBase = $"user_{user.UserId}";
             var imageExtensions = new[] { ".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tiff" };
 
-            foreach (var ext in imageExtensions)
+            // Find the first file that matches the pattern user_{userId}.* in the uploads folder
+            var directoryInfo = new DirectoryInfo(uploadsFolder);
+            if (directoryInfo.Exists)
             {
-                var fileName = fileNameBase + ext;
-                var filePath = Path.Combine(uploadsFolder, fileName);
-                if (System.IO.File.Exists(filePath))
+                var userFiles = directoryInfo.GetFiles($"{fileNameBase}.*");
+                var userFile = userFiles.FirstOrDefault(f => imageExtensions.Contains(f.Extension.ToLower()));
+                if (userFile != null)
                 {
                     var request = HttpContext.Request;
                     var baseUrl = $"{request.Scheme}://{request.Host}";
-                    profilePictureUrl = $"{baseUrl}/UserProfiles/{fileName}";
-                    break;
+                    profilePictureUrl = $"{baseUrl}/UserProfiles/{userFile.Name}";
                 }
             }
 
@@ -104,14 +105,27 @@ namespace DocBox.Controllers
             {
                 var uploadsFolder = Path.Combine("UserProfiles");
                 Directory.CreateDirectory(uploadsFolder);
-                var fileName = $"user_{user.UserId}{Path.GetExtension(request.ProfilePicture.FileName)}";
-                var filePath = Path.Combine(uploadsFolder, fileName);
+                var fileNameBase = $"user_{user.UserId}";
+                var imageExtensions = new[] { ".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tiff" };
 
-                using (var stream = new FileStream(filePath, FileMode.Create))
+                // Delete old profile pictures for this user
+                foreach (var ext in imageExtensions)
+                {
+                    var oldFile = Path.Combine(uploadsFolder, fileNameBase + ext);
+                    if (System.IO.File.Exists(oldFile))
+                    {
+                        System.IO.File.Delete(oldFile);
+                    }
+                }
+
+                // Save the new profile picture
+                var newFileName = fileNameBase + Path.GetExtension(request.ProfilePicture.FileName).ToLower();
+                var newFilePath = Path.Combine(uploadsFolder, newFileName);
+
+                using (var stream = new FileStream(newFilePath, FileMode.Create))
                 {
                     await request.ProfilePicture.CopyToAsync(stream);
                 }
-                
             }
 
             await _context.SaveChangesAsync();
