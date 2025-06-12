@@ -72,9 +72,46 @@ namespace DocBox.Controllers
             if (company == null)
                 return NotFound("Company not found.");
 
-            // Remove users (and related data if needed)
-            if (company.Users.Any())
+            var userIds = company.Users.Select(u => u.UserId).ToList();
+
+            if (userIds.Any())
             {
+                // Remove FileAccessControls related to FileSharings
+                var fileSharingIds = await _context.FileSharings
+                    .Where(fs => userIds.Contains(fs.SharedWithUserId) || userIds.Contains(fs.OwnerUserId))
+                    .Select(fs => fs.FileSharingId)
+                    .ToListAsync();
+
+                var fileAccessControls = _context.FileAccessControls
+                    .Where(fac => fileSharingIds.Contains(fac.FileSharingId));
+                _context.FileAccessControls.RemoveRange(fileAccessControls);
+
+                // Remove FileSharings
+                var fileSharings = _context.FileSharings
+                    .Where(fs => userIds.Contains(fs.SharedWithUserId) || userIds.Contains(fs.OwnerUserId));
+                _context.FileSharings.RemoveRange(fileSharings);
+
+                // Remove FileShareLogs
+                var fileShareLogs = _context.FileShareLogs
+                    .Where(fsl => userIds.Contains(fsl.SharedWithUserId) || userIds.Contains(fsl.OwnerUserId));
+                _context.FileShareLogs.RemoveRange(fileShareLogs);
+
+                // Remove FileAccessLogs
+                var fileAccessLogs = _context.FileAccessLogs
+                    .Where(fal => userIds.Contains(fal.UserId));
+                _context.FileAccessLogs.RemoveRange(fileAccessLogs);
+
+                // Remove FileVersions
+                var fileVersions = _context.FileVersions
+                    .Where(fv => userIds.Contains(fv.UserId));
+                _context.FileVersions.RemoveRange(fileVersions);
+
+                // Remove UserActivities
+                var userActivities = _context.UserActivities
+                    .Where(ua => userIds.Contains(ua.UserId));
+                _context.UserActivities.RemoveRange(userActivities);
+
+                // Remove Users
                 _context.Users.RemoveRange(company.Users);
             }
 
@@ -94,6 +131,7 @@ namespace DocBox.Controllers
 
             return Ok(new { message = "Company and repository removed successfully." });
         }
+
 
         [HttpGet("backup-info")]
         public IActionResult GetBackupInfo()
