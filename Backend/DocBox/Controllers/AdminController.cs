@@ -50,7 +50,7 @@ public class AdminController : ControllerBase
         var randomUsername = GenerateRandomString(8); 
         var randomPassword = GenerateRandomString(12); 
 
-       
+    
         var passwordHash = HashPassword(randomPassword);
 
        
@@ -151,15 +151,6 @@ public class AdminController : ControllerBase
 
 
 
-
-
-
-
-
-
-
-
-
     private void CreateUserFolder(string companyName, string email)
     {
        
@@ -233,52 +224,8 @@ public class AdminController : ControllerBase
         }
     }
 
-    // Add these models to your AdminController
-    public class DashboardStats
-    {
-        public int ActiveUsers { get; set; }
-        public int InactiveUsers { get; set; }
-        public List<UserLoginInfo> UserLoginTimes { get; set; }
-        public List<FileUploadStat> FileUploadStats { get; set; }
-        public List<FileActivity> MostActiveFiles { get; set; }
-        public List<UserActivityStat> TopSenders { get; set; }
-        public List<UserActivityStat> TopReceivers { get; set; }
-    }
-
-    public class UserLoginInfo
-    {
-        public int UserId { get; set; }
-        public string Email { get; set; }
-        public DateTime? LastLogin { get; set; }
-        public string LastLoginRelative => LastLogin.HasValue
-            ? FormatRelativeTime(LastLogin.Value)
-            : "Never";
-    }
-
-    public class FileUploadStat
-    {
-        public int UserId { get; set; }
-        public string Email { get; set; }
-        public int FileCount { get; set; }
-        public long TotalSize { get; set; }
-        public string FormattedSize => FormatSize(TotalSize);
-    }
-
-    public class FileActivity
-    {
-        public string FileName { get; set; }
-        public int DownloadCount { get; set; }
-        public int ShareCount { get; set; }
-    }
-
-    public class UserActivityStat
-    {
-        public int UserId { get; set; }
-        public string Email { get; set; }
-        public int ActivityCount { get; set; }
-    }
-
-    // Add this endpoint to AdminController
+    
+  
     [HttpGet("dashboard-stats")]
     public async Task<IActionResult> GetDashboardStats()
     {
@@ -422,4 +369,50 @@ public class AdminController : ControllerBase
         }
         return $"{len:0.##} {sizes[order]}";
     }
+    #region models
+    public class DashboardStats
+    {
+        public int ActiveUsers { get; set; }
+        public int InactiveUsers { get; set; }
+        public List<UserLoginInfo> UserLoginTimes { get; set; }
+        public List<FileUploadStat> FileUploadStats { get; set; }
+        public List<FileActivity> MostActiveFiles { get; set; }
+        public List<UserActivityStat> TopSenders { get; set; }
+        public List<UserActivityStat> TopReceivers { get; set; }
+    }
+
+    public class UserLoginInfo
+    {
+        public int UserId { get; set; }
+        public string Email { get; set; }
+        public DateTime? LastLogin { get; set; }
+        public string LastLoginRelative => LastLogin.HasValue
+            ? FormatRelativeTime(LastLogin.Value)
+            : "Never";
+    }
+
+    public class FileUploadStat
+    {
+        public int UserId { get; set; }
+        public string Email { get; set; }
+        public int FileCount { get; set; }
+        public long TotalSize { get; set; }
+        public string FormattedSize => FormatSize(TotalSize);
+    }
+
+    public class FileActivity
+    {
+        public string FileName { get; set; }
+        public int DownloadCount { get; set; }
+        public int ShareCount { get; set; }
+    }
+
+    public class UserActivityStat
+    {
+        public int UserId { get; set; }
+        public string Email { get; set; }
+        public int ActivityCount { get; set; }
+    }
+    #endregion
+
 }

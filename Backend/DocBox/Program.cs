@@ -5,14 +5,13 @@ using Microsoft.IdentityModel.Tokens;
 using Microsoft.OpenApi.Models;
 using System.Text;
 using System.Net.Mail;
-using DocBox.Services;
+
 
 var builder = WebApplication.CreateBuilder(args);
 
 builder.Services.AddControllers();
 builder.Services.AddEndpointsApiExplorer();
 JwtManager.Initialize(builder.Configuration);
-// Configure Swagger
 builder.Services.AddSwaggerGen(c =>
 {
     c.SwaggerDoc("v1", new OpenApiInfo { Title = "DocBox API", Version = "v1" });
@@ -147,19 +146,14 @@ app.UseHttpsRedirection();
 app.UseStaticFiles();
 
 //app.UseCors("AllowSpecificOrigin");
-
 app.UseCors("AllowAll");
-
-
 app.UseAuthentication();
 app.UseAuthorization();
-
 app.MapControllers();
 //var backupService = app.Services.GetService<BackupService>();
 //if (backupService != null)
 //{
-   
+
 //    backupService.PerformBackup().Wait();
 //}
-
 app.Run();
