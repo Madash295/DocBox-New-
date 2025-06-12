@@ -29,7 +29,9 @@ namespace DocBox.Controllers
             if (!int.TryParse(userIdClaim.Value, out int userId))
                 return null;
 
-            return await _context.Users.FirstOrDefaultAsync(u => u.UserId == userId);
+            return await _context.Users
+        .Include(u => u.Company)
+        .FirstOrDefaultAsync(u => u.UserId == userId);
         }
 
 
@@ -46,6 +48,42 @@ namespace DocBox.Controllers
                 return builder.ToString();
             }
         }
+
+        [HttpGet("me")]
+        public async Task<IActionResult> GetUserInfo()
+        {
+            var user = await GetAuthenticatedUserAsync();
+            if (user == null)
+                return Unauthorized("User not authenticated.");
+
+            string? profilePictureUrl = null;
+            var uploadsFolder = Path.Combine("UserProfiles");
+            var fileNameBase = $"user_{user.UserId}";
+            var imageExtensions = new[] { ".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tiff" };
+
+            foreach (var ext in imageExtensions)
+            {
+                var fileName = fileNameBase + ext;
+                var filePath = Path.Combine(uploadsFolder, fileName);
+                if (System.IO.File.Exists(filePath))
+                {
+                    var request = HttpContext.Request;
+                    var baseUrl = $"{request.Scheme}://{request.Host}";
+                    profilePictureUrl = $"{baseUrl}/UserProfiles/{fileName}";
+                    break;
+                }
+            }
+
+            return Ok(new
+            {
+                name = user.Username,
+                email = user.Email,
+                company = user.Company?.CompanyName,
+                profilePicture = profilePictureUrl
+            });
+        }
+
+
 
 
         [HttpPost("update-profile")]
@@ -73,7 +111,7 @@ namespace DocBox.Controllers
                 {
                     await request.ProfilePicture.CopyToAsync(stream);
                 }
-                // No need to update the user model
+                
             }
 
             await _context.SaveChangesAsync();
