@@ -16,7 +16,7 @@ public class BackupService : BackupServiceBase
     {
         _config = config;
         _env = env;
-        _backupRoot = @"D:\Backups\DocBox";
+        _backupRoot = _config.GetSection("Backup")["OutputFolder"] ?? @"D:\Backups\DocBox";
         _sourcePath = Path.Combine(_env.ContentRootPath, "wwwroot");
         _appSettingsPath = Path.Combine(_env.ContentRootPath, "appsettings.json");
         _appDataPath = Path.Combine(_env.ContentRootPath, "App_Data");

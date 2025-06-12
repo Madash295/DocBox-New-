@@ -98,7 +98,7 @@ namespace DocBox.Controllers
         [HttpGet("backup-info")]
         public IActionResult GetBackupInfo()
         {
-            var backupRoot = @"D:\Backups\DocBox"; // Should match BackupService
+            var backupRoot = @"D:\Backups\DocBox"; 
             if (!Directory.Exists(backupRoot))
                 return Ok(new List<object>());
 
@@ -152,7 +152,7 @@ namespace DocBox.Controllers
         [HttpPost("restore-backup")]
         public async Task<IActionResult> RestoreBackup([FromBody] string backupFolderName)
         {
-            var backupRoot = @"D:\Backups\DocBox";
+            var backupRoot = _configuration.GetSection("Backup")["OutputFolder"] ?? @"D:\Backups\DocBox";
             var backupPath = Path.Combine(backupRoot, backupFolderName);
 
             if (!Directory.Exists(backupPath))
