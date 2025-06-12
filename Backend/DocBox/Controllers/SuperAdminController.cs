@@ -129,18 +129,6 @@ namespace DocBox.Controllers
             return size;
         }
 
-
-
-
-
-
-
-
-
-
-
-
-
         [HttpGet("users-joined")]
         public async Task<IActionResult> GetUsersJoined([FromQuery] DateTime from, [FromQuery] DateTime to)
         {
