@@ -2844,7 +2844,7 @@ namespace DocBox.Controllers
                 return Unauthorized();
 
             var userFolderPath = GetUserFolderPath(user);
-            var trashFolderPath = Path.Combine(userFolderPath, "Trash", path ?? string.Empty);
+            var trashFolderPath = Path.Combine(userFolderPath, "Trashed", path ?? string.Empty);
 
             if (!Directory.Exists(trashFolderPath))
                 return Ok(new List<object>());
